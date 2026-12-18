@@ -48,8 +48,11 @@ fn terminal() -> bool {
         && std::env::var_os("CI").is_none()
 }
 
-fn wide() -> bool {
-    matches!(terminal_size(), Some((Width(60..), Height(8..))))
+fn progress_width() -> Option<usize> {
+    match terminal_size() {
+        Some((Width(w @ 60..), Height(8..))) => Some(w.into()),
+        _ => None,
+    }
 }
 
 impl Output {
@@ -59,12 +62,15 @@ impl Output {
     pub(crate) fn decorated(&self) -> bool {
         !self.plain && terminal() && std::env::var("TERM").as_deref() != Ok("dumb")
     }
-    pub fn run<T>(&self, stage: Option<&'static str>, work: impl FnOnce() -> T) -> T {
+    pub fn run<T>(&self, stage: Option<&str>, work: impl FnOnce() -> T) -> T {
         let Some(label) = stage.filter(|_| !self.quiet && !self.json && !self.no_progress) else {
             return work();
         };
+        let label = clean(label);
         let start = Instant::now();
-        if self.verbose || self.no_motion || !self.decorated() || !wide() {
+        let width =
+            progress_width().filter(|_| !self.verbose && !self.no_motion && self.decorated());
+        let Some(width) = width else {
             if self.verbose || terminal() {
                 eprintln!("... {label}")
             }
@@ -73,7 +79,9 @@ impl Output {
                 eprintln!("    {label}  {:.2}s", start.elapsed().as_secs_f32())
             }
             return result;
-        }
+        };
+        let color = self.colors();
+        let label = crate::choose::shorten(&label, width - 20);
         thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<()>();
             scope.spawn(move || {
@@ -83,13 +91,16 @@ impl Output {
                     .into_iter()
                     .cycle()
                 {
-                    if rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) || !wide() {
+                    if rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout)
+                        || progress_width() != Some(width)
+                    {
                         break;
                     }
                     let _ = write!(
                         io::stderr(),
-                        "\r{frame}  {label}  {:.1}s",
-                        start.elapsed().as_secs_f32()
+                        "\r{}  {label}  {}",
+                        paint(&frame.to_string(), color, 36),
+                        paint(&format!("{:.1}s", start.elapsed().as_secs_f32()), color, 2)
                     );
                     drew = true;
                     delay = Duration::from_millis(100);
@@ -105,6 +116,9 @@ impl Output {
     }
     pub fn accent(&self, s: &str) -> String {
         paint(s, self.colors(), 36)
+    }
+    pub(crate) fn muted(&self, s: &str) -> String {
+        paint(s, self.colors(), 2)
     }
     fn colors(&self) -> bool {
         self.decorated()

@@ -168,7 +168,11 @@ impl Screen {
         } else {
             "Check required"
         };
-        let mark = if issues.is_empty() { Done } else { Warn };
+        let mark = if !issues.is_empty() || d["tcp"] == false || d["loopback_owned"] == false {
+            Warn
+        } else {
+            Done
+        };
         self.title(mark, &format!("{account}  /  {label}"));
         if d["target"] != name {
             self.row("Alias", name);
@@ -250,7 +254,9 @@ impl Screen {
         if let Some(cmd) = hint {
             self.next(&cmd);
         } else if issues.is_empty() {
-            if d["tcp"] == true && d["https"].is_null() && d["loopback_owned"] == true {
+            if added && matches!(mark, Warn) {
+                self.next(&format!("hobo doctor {name}"));
+            } else if d["tcp"] == true && d["https"].is_null() && d["loopback_owned"] == true {
                 self.next(&format!("hobo doctor {name} --check-proxy"));
             } else if added || d["signing_profile"] == false {
                 self.next(&format!("hobo diff {name}"));

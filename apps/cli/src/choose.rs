@@ -13,7 +13,7 @@ pub fn input(prompt: &str) -> Result<String> {
     Ok(text.trim().to_owned())
 }
 
-fn shorten(text: &str, columns: usize) -> String {
+pub(crate) fn shorten(text: &str, columns: usize) -> String {
     if text.width() <= columns {
         return text.to_owned();
     }
@@ -40,7 +40,12 @@ impl Output {
         let term = Term::stderr();
         let (height, width) = term.size();
         let items = options.iter().map(|v| clean(v)).collect::<Vec<_>>();
-        if !self.decorated() || self.no_motion || width < 60 || height < 12 {
+        if !self.decorated()
+            || self.no_motion
+            || width < 60
+            || height < 12
+            || title.width() + 4 > usize::from(width)
+        {
             eprintln!("{title}");
             for (i, s) in items.iter().enumerate() {
                 eprintln!("  {}. {s}", i + 1);
@@ -60,36 +65,46 @@ impl Output {
                 {
                     return Ok(v - 1);
                 }
+                eprintln!("Enter a number from 1 to {} or q to cancel.", items.len());
             }
         }
         let mut index = default;
-        eprintln!("◆  {title}");
+        let guide = self.muted("│");
         loop {
+            eprintln!("{}  {title}", self.accent("◆"));
             let count = items.len().min(7);
             let first = index.saturating_sub(count - 1);
             for (i, text) in items.iter().enumerate().skip(first).take(count) {
                 let row = shorten(text, width as usize - 9);
                 if index == i {
-                    eprintln!("│  › {}", self.accent(&row));
+                    eprintln!("{guide}  {}", self.accent(&format!("› {row}")));
                 } else {
-                    eprintln!("│    {row}");
+                    eprintln!("{guide}    {row}");
                 }
             }
             eprintln!(
-                "└  ↑↓ move   Enter select   Esc cancel   {}/{}",
-                index + 1,
-                items.len()
+                "{}",
+                self.muted(&format!(
+                    "└  ↑↓ move   Enter select   Esc cancel   {}/{}",
+                    index + 1,
+                    items.len()
+                ))
             );
             let key = term.read_key_raw()?;
             if term.size() != (height, width) {
                 bail!("terminal resized; retry selection")
             }
-            term.clear_last_lines(count + 1)?;
+            term.clear_last_lines(count + 2)?;
             match key {
                 Key::ArrowUp | Key::Char('k') => index = (index + items.len() - 1) % items.len(),
                 Key::ArrowDown | Key::Char('j') => index = (index + 1) % items.len(),
                 Key::Enter => {
-                    eprintln!("└  ✓ {}", items[index]);
+                    eprintln!(
+                        "{}  {title}  {}  {}",
+                        self.muted("◇"),
+                        self.muted("/"),
+                        self.accent(&items[index])
+                    );
                     return Ok(index);
                 }
                 Key::CtrlC | Key::Escape | Key::Char('q') => bail!("cancelled"),

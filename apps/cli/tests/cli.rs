@@ -17,6 +17,46 @@ fn invoke(args: &[&str]) -> (bool, Value) {
     (result.status.success(), json)
 }
 #[test]
+fn summaries_keep_diagnostics_and_machine_output_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("profile.json"),
+        r#"{"schema":1,"identity":{"name":"Example","email":"x@example.org"},"machines":{"demo":{"host":"example.invalid","proxy":17897}}}"#).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hobo"))
+            .env("HOBO_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains('\x1b'));
+        text
+    };
+    let summary = run(&["--plain", "status"]);
+    assert_eq!(summary, run(&["status"]));
+    assert!(
+        summary.contains("Local status") && summary.contains("demo") && summary.contains("17897")
+    );
+    assert!(!summary.contains("ssh_forward") && !summary.contains("false"));
+    let details = run(&["--verbose", "status"]);
+    assert!(details.contains("ssh_forward") && details.contains("false"));
+    let path = dir.path().join("bundle.json");
+    let exported = run(&["export", "demo", "-o", path.to_str().unwrap()]);
+    assert!(
+        exported.contains("demo  /  Public bundle exported") && exported.contains("bundle.json")
+    );
+    let json: Value = serde_json::from_str(&run(&["--json", "diff"])).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "schema":1, "command":"diff", "status":"ok", "exitCode":0,
+            "result":{"git":"Example","email":"x@example.org","machines":["demo"],"fingerprint":null,"unsynced":null}
+        })
+    );
+}
+
+#[test]
 fn no_secret_prompt_on_pipe() {
     let (ok, value) = invoke(&["init", "gh:example/test"]);
     assert!(!ok);

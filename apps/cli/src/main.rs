@@ -210,7 +210,8 @@ fn apply(
     p: Option<&Deployment>,
     flags: &Changes,
 ) -> Result<Value> {
-    let mut report = out.run(Some("Checking managed files"), || {
+    let target_name = host.unwrap_or("local");
+    let mut report = out.run(Some(&format!("Checking files on {target_name}")), || {
         target::execute(host, action, p, None, false, flags.alternate_login)
     })?;
     let plan = report["plan"].take();
@@ -241,10 +242,20 @@ fn apply(
             ui::sanitize(&mut preview);
             eprintln!("{}", out.render(action, host, &preview, "review"));
             if report["login_change"] == true && !authorized {
-                authorized = out.confirm("Change login access for this account?")?;
+                ensure!(
+                    out.confirm("Change SSH login access for this account?")?,
+                    "cancelled"
+                );
+                authorized = true;
             }
             if report["signing_change"] == true && !signing {
-                signing = out.confirm("Change the signing identity for commits and tags?")?;
+                let prompt = if report["signer"].is_string() {
+                    "Use this key to sign commits and tags?"
+                } else {
+                    "Remove Hobo signing settings?"
+                };
+                ensure!(out.confirm(prompt)?, "cancelled");
+                signing = true;
             }
         }
         ensure!(
@@ -255,7 +266,7 @@ fn apply(
             report["signing_change"] != true || signing,
             "review the signing key first, then pass --accept-signing"
         );
-        out.run(Some("Applying approved changes"), || {
+        out.run(Some(&format!("Applying changes on {target_name}")), || {
             target::execute(
                 host,
                 action,
@@ -449,7 +460,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                 state: Lifecycle::Active,
             };
             p.target(&machine)?;
-            let mut probe = out.run(Some("Checking SSH and tools"), || {
+            let mut probe = out.run(Some(&format!("Checking SSH on {}", machine.host)), || {
                 target::probe(&machine.host, proxy, None)
             })?;
             if !out.json {
@@ -495,7 +506,14 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             for name in p.machines.keys() {
                 rows.push(match sync(out, &p, name, &changes) {
                     Ok(r) => r,
-                    Err(e) if e.to_string() == "cancelled" => return Err(e),
+                    Err(e) if e.to_string() == "cancelled" => {
+                        if !rows.is_empty() && !out.json {
+                            let mut previous = json!({"targets":rows});
+                            ui::sanitize(&mut previous);
+                            eprintln!("{}", out.render("sync", None, &previous, "partial"));
+                        }
+                        return Err(e);
+                    }
                     Err(e) => {
                         json!({"target":name,"error":e.to_string(),"next":["hobo","doctor",name]})
                     }
@@ -683,11 +701,11 @@ fn main() -> std::process::ExitCode {
     }
     .filter(|s| slug(s));
     let stage = match &cli.command {
-        Action::Doctor { .. } => Some("Checking target"),
-        Action::Status { live: true } => Some("Checking targets"),
+        Action::Doctor { name, .. } => Some(format!("Checking {name}")),
+        Action::Status { live: true } => Some("Checking targets".to_owned()),
         _ => None,
     };
-    let (status, mut data, code) = match out.run(stage, || execute(cli.command, &out)) {
+    let (status, mut data, code) = match out.run(stage.as_deref(), || execute(cli.command, &out)) {
         Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
         Ok(v) => ("ok", v, 0),
         Err(e) if e.to_string() == "cancelled" => ("cancelled", json!({"error":"cancelled"}), 130),

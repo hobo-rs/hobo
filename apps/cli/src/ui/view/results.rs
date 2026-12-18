@@ -32,9 +32,9 @@ impl Screen {
             "export" => {
                 self.title(
                     Done,
-                    &format!("{}  /  Public bundle exported", field(d, "target")),
+                    &format!("{}  /  Public bundle exported", field(d, "exported")),
                 );
-                self.row("File", &field(d, "exported"));
+                self.row("File", &field(d, "file"));
             }
             "collect" => {
                 self.title(Done, "Local profile saved");
