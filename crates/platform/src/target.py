@@ -108,6 +108,38 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def managed(current, record, path):
+    check(current.count(begin) == current.count(end) == 1, f"missing or duplicated block: {path}")
+    start = current.index(begin)
+    stop = current.index(end) + len(end)
+    if record["newline"]:
+        check(start > 0 and current[start-1:start] == b"\n", f"edited boundary: {path}")
+        start -= 1
+    check(digest(current[start:stop]) == record["hash"], f"manual edit in {path}")
+    return start, stop
+
+
+def rotate(old, record, parts, retire):
+    """A replacement is staged alongside previous keys before any retirement."""
+    if not record:
+        return [], []
+    check(old, "managed login file missing")
+    start, stop = managed(old, record, auth)
+    keys = old[start:stop].split(begin)[1].split(end)[0].splitlines(keepends=True)
+    candidate = parts.get(auth)
+    current = (old[:start] + old[stop:]).split()
+    if candidate and candidate.split()[1] in current:
+        # An existing restricted grant must not be broadened.
+        parts.pop(auth)
+        candidate = None
+    if candidate and (not retire or candidate not in keys):
+        retained = [line for line in keys if line != candidate and line.split()[1] not in current]
+        parts[auth] = b"".join(retained + [candidate])
+    previous = [k.split(b"hobo:")[-1].strip().decode() for k in keys]
+    dropped = [fp for fp in previous if fp.encode() not in parts.get(auth, b"")]
+    return previous, dropped
+
+
 def merge(path, old, record, part, restore):
     """Only touch exact managed blocks. Never store or restore unrelated secrets."""
     current = old or b""
@@ -120,13 +152,7 @@ def merge(path, old, record, part, restore):
             return old, None
         return part, {"hash": digest(part)} if part else None
     if record:
-        check(current.count(begin) == current.count(end) == 1, f"missing or duplicated block: {path}")
-        start = current.index(begin)
-        stop = current.index(end) + len(end)
-        if record["newline"]:
-            check(start > 0 and current[start-1:start] == b"\n", f"edited boundary: {path}")
-            start -= 1
-        check(digest(current[start:stop]) == record["hash"], f"manual edit in {path}")
+        start, stop = managed(current, record, path)
         current = current[:start] + current[stop:]
     elif part:
         check(begin not in current and end not in current, f"untracked Hobo block: {path}")
@@ -166,22 +192,33 @@ def transaction(request, action):
     modes = {p: p.stat().st_mode & 0o777 if data is not None else
              (0o700 if p == wrapper else 0o600) for p, data in before.items()}
     records = json.loads(before[state_file] or b"{}")
+    owner = [os.getuid(), str(home)]
+    check(isinstance(records, dict) and records.get("owner", owner) == owner,
+          "deployment belongs to another account")
     if action == "restore":
         check(before[state_file] is not None, "no deployment baseline")
     parts = desired(request["profile"]) if action == "deploy" else {}
+    previous, dropped = rotate(before[auth], records.get(str(auth)), parts, request.get("alternate"))
     after, manifest = {}, {}
     for path in paths:
+        baseline = records.get(str(path), {})
+        if "mode" in baseline:
+            check(baseline["mode"] == modes[path], f"manual permission change: {path}")
         value, record = merge(path, before[path], records.get(str(path)),
                               parts.get(path), action == "restore")
         after[path] = value
         if record:
+            record["mode"] = modes[path]
             manifest[str(path)] = record
+    if manifest:
+        manifest["owner"] = owner
     after[state_file] = json.dumps(manifest, sort_keys=True).encode() if manifest else None
     changed = [p for p in after if before[p] != after[p]]
-    token = digest(json.dumps([(str(p), digest(v) if v is not None else None,
+    token = digest(json.dumps([(str(p), modes[p], digest(v) if v is not None else None,
                                 digest(after[p]) if after[p] is not None else None)
                                for p, v in before.items()]).encode())
     result = {"changes": [str(p) for p in changed], "plan": token,
+              "previous_logins": previous, "retiring_logins": dropped,
               "login_change": auth in changed, "signing_change": ring in changed}
     if auth in parts:
         result["login_fingerprint"] = parts[auth].decode().split("hobo:")[-1].strip()
@@ -190,12 +227,14 @@ def transaction(request, action):
     check(request["plan"] == token, "configuration changed after preview")
     if auth in changed:
         check(request.get("authorize"), "login key change requires explicit authorization")
-        if records.get(str(auth)):
+        if dropped:
             check(request.get("alternate"), "verify alternate login before removing old access")
     done = []
     try:
         for p in changed:
             check(read(p) == before[p], f"concurrent edit: {p}")
+            if before[p] is not None:
+                check(p.stat().st_mode & 0o777 == modes[p], f"permission change: {p}")
             replace(p, after[p], modes[p])
             done.append(p)
         for p in changed:

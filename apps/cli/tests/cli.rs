@@ -33,6 +33,33 @@ fn nothing_to_restore() {
     assert!(!ok);
     assert_eq!(value["status"], "error");
 }
+
+#[test]
+fn offline_removal_suspends_batch_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("profile.json"),
+        r#"{"schema":1,"identity":{"name":"X","email":"x@example.org"},"machines":{"dev":{"host":"dev"},"test":{"host":"test","state":"paused"}}}"#).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hobo"))
+            .env("HOBO_HOME", dir.path())
+            .env("PATH", dir.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert!(
+        run(&["remove", "dev", "--apply"])["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("removal pending")
+    );
+    let result = run(&["sync", "--all", "--apply"]);
+    assert_eq!(result["result"]["targets"][0]["skipped"], "pending_removal");
+    assert_eq!(result["result"]["targets"][1]["skipped"], "paused");
+    assert_eq!(run(&["deploy", "dev"])["status"], "error");
+}
 #[test]
 fn reject_malicious_destination() {
     let (ok, _) = invoke(&["add", "evil;echo"]);

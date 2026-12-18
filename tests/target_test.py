@@ -115,6 +115,42 @@ test ! -d "$GNUPGHOME/private-keys-v1.d"
         self.assertFalse(directory.exists())
         self.assertEqual(fp, self.run_tool("git","log","-1","--format=%GF").strip())
 
+    def test_key_rotation(self):
+        auth = self.home / ".ssh/authorized_keys"
+        def key(name):
+            self.run_tool("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", name)
+            return " ".join((self.home / (name + ".pub")).read_text().split()[:2])
+        first, second = key("one"), key("two")
+        self.identity["ssh_public"] = first
+        self.apply(authorize=True)
+        self.identity["ssh_public"] = second
+        self.apply(authorize=True)
+        self.assertIn(first, auth.read_text())
+        self.assertIn(second, auth.read_text())
+        self.assertFalse(self.request()["changes"])
+        preview = self.request(alternate=True)
+        self.assertEqual(len(preview["retiring_logins"]), 1)
+        self.request(plan=preview["plan"], authorize=True, alternate=True)
+        self.assertNotIn(first, auth.read_text())
+        self.assertIn(second, auth.read_text())
+
+    def test_baseline_binding(self):
+        rc = self.home / ".bashrc"
+        rc.write_text("original")
+        rc.chmod(0o640)
+        plan = self.request()["plan"]
+        rc.chmod(0o600)
+        self.request(plan=plan, expected=1)
+        self.apply()
+        self.target["proxy"] = 18181
+        self.apply()
+        state = self.home / ".config/hobo/deployment.json"
+        manifest = json.loads(state.read_bytes())
+        self.assertEqual(manifest[".bashrc"]["mode"], 0o600)
+        manifest["owner"] = [0, "/other"]
+        state.write_text(json.dumps(manifest))
+        self.request("restore", expected=1)
+
     def test_symlink(self):
         (self.home/".bashrc").symlink_to("/dev/null")
         self.request(expected=1)

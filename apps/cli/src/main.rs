@@ -2,7 +2,7 @@ mod identity;
 mod ui;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use hobo_core::{Deployment, Machine, Profile, slug, valid_host};
+use hobo_core::{Deployment, Lifecycle, Machine, Profile, slug, valid_host};
 use hobo_platform::{local, proxy, target, tunnels};
 use serde_json::{Value, json};
 use std::{
@@ -27,7 +27,7 @@ struct Changes {
     #[arg(long, requires = "apply")]
     authorize: bool,
     /// Confirm a working alternative login before removing managed access
-    #[arg(long, requires = "authorize")]
+    #[arg(long)]
     alternate_login: bool,
     /// Approve changes to the signing identity
     #[arg(long, requires = "apply")]
@@ -119,7 +119,7 @@ enum Action {
         #[command(flatten)]
         changes: Changes,
     },
-    /// Clean and then forget an online target
+    /// Queue removal and forget only after successful cleanup
     Remove {
         name: String,
         #[command(flatten)]
@@ -147,7 +147,7 @@ fn apply(
     p: Option<&Deployment>,
     flags: &Changes,
 ) -> Result<Value> {
-    let mut report = target::execute(host, action, p, None, false, false)?;
+    let mut report = target::execute(host, action, p, None, false, flags.alternate_login)?;
     let plan = report["plan"].take();
     let change = report["changes"].as_array().context("invalid plan")?;
     if flags.apply && !change.is_empty() {
@@ -184,6 +184,13 @@ fn deploy(p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
     let m = lookup(p, name)?;
     apply(Some(&m.host), "deploy", Some(&p.target(m)?), flags)
 }
+fn sync(p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
+    let machine = lookup(p, name)?;
+    if !machine.state.active() {
+        return Ok(json!({"target":name,"skipped":machine.state}));
+    }
+    deploy(p, name, flags)
+}
 fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
     let data = p.target(lookup(p, name)?)?;
     let mut f = std::fs::File::create_new(path)?;
@@ -202,6 +209,10 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
             ensure!(interactive, "connect requires an interactive terminal");
             let p = profile()?;
             let machine = lookup(&p, &name)?;
+            ensure!(
+                machine.state.active(),
+                "target is paused or pending removal"
+            );
             if agent || gpg.is_some() {
                 eprintln!(
                     "!  {} can request authentication or signing during this session.",
@@ -287,6 +298,7 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 host,
                 proxy,
                 authorize: login_key,
+                state: Lifecycle::Active,
             };
             p.target(&machine)?;
             target::probe(&machine.host, proxy)?;
@@ -296,7 +308,15 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
         }
         Export { name, output } => export(&profile()?, &name, &output),
         Setup { file, changes } => apply(None, "deploy", Some(&local::read(&file)?), &changes),
-        Deploy { name, changes } => deploy(&profile()?, &name, &changes),
+        Deploy { name, changes } => {
+            let mut p = profile()?;
+            let result = deploy(&p, &name, &changes)?;
+            if changes.apply && lookup(&p, &name)?.state == Lifecycle::Paused {
+                p.machines.get_mut(&name).unwrap().state = Lifecycle::Active;
+                local::save(&profile_file()?, &p)?;
+            }
+            Ok(result)
+        }
         Diff { name: Some(name) } => deploy(&profile()?, &name, &Changes::default()),
         Diff { name: None } => {
             let p = profile()?;
@@ -311,11 +331,11 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
         } => {
             let p = profile()?;
             if let Some(n) = name {
-                return deploy(&p, &n, &changes);
+                return sync(&p, &n, &changes);
             }
             let mut rows = vec![];
             for name in p.machines.keys() {
-                rows.push(match deploy(&p, name, &changes) {
+                rows.push(match sync(&p, name, &changes) {
                     Ok(r) => r,
                     Err(e) => json!({"target":name,"error":e.to_string()}),
                 })
@@ -338,24 +358,44 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 _ => unreachable!(),
             };
             let mut p = profile()?;
+            let m = lookup(&p, &name)?;
+            ensure!(
+                forget || m.state != Lifecycle::PendingRemoval,
+                "retry remove to finish pending removal"
+            );
             if flags.apply {
                 ensure!(
                     !tunnels::active(&name)?,
                     "stop the proxy daemon before cleanup"
-                )
+                );
+                if forget {
+                    p.machines.get_mut(&name).unwrap().state = Lifecycle::PendingRemoval;
+                    local::save(&profile_file()?, &p)?;
+                }
             }
-            let mut report = apply(Some(&lookup(&p, &name)?.host), op, None, &flags)?;
+            let mut report =
+                apply(Some(&lookup(&p, &name)?.host), op, None, &flags).map_err(|e| {
+                    if forget && flags.apply {
+                        anyhow::anyhow!("removal pending; retry remove after resolving: {e}")
+                    } else {
+                        e
+                    }
+                })?;
             if forget && flags.apply {
                 p.machines.remove(&name);
                 local::save(&profile_file()?, &p)?;
                 report["removed"] = json!(name);
+            } else if flags.apply {
+                p.machines.get_mut(&name).unwrap().state = Lifecycle::Paused;
+                local::save(&profile_file()?, &p)?;
+                report["paused"] = json!(name);
             }
             Ok(report)
         }
         Status => {
             let mut rows = vec![];
             for (alias, m) in profile()?.machines {
-                rows.push(json!({"alias":alias,"host":m.host,"proxy":m.proxy,"supervised":tunnels::active(&alias)?}));
+                rows.push(json!({"alias":alias,"host":m.host,"state":m.state,"proxy":m.proxy,"supervised":tunnels::active(&alias)?}));
             }
             Ok(json!({"machines":rows}))
         }

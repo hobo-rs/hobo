@@ -50,6 +50,7 @@ pub struct Tunnel {
 }
 impl Tunnel {
     pub fn new(alias: &str, m: &Machine, local: u16) -> Result<Self> {
+        ensure!(m.state.active(), "target is paused or pending removal");
         ensure!(local > 0, "invalid local port");
         let remote = m.proxy.context("register a proxy port first")?;
         ensure!(remote > 0, "invalid remote port");

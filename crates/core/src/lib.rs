@@ -30,6 +30,21 @@ pub struct Machine {
     pub proxy: Option<u16>,
     #[serde(default)]
     pub authorize: bool,
+    #[serde(default, skip_serializing_if = "Lifecycle::active")]
+    pub state: Lifecycle,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    #[default]
+    Active,
+    Paused,
+    PendingRemoval,
+}
+impl Lifecycle {
+    pub fn active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +149,10 @@ impl Profile {
     }
     pub fn target(&self, m: &Machine) -> Result<Deployment> {
         self.validate()?;
+        ensure!(
+            m.state != Lifecycle::PendingRemoval,
+            "removal pending; retry remove when online"
+        );
         let mut identity = self.identity.clone();
         if !m.authorize {
             identity.ssh_public = None
