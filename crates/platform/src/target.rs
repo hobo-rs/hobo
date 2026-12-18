@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+
 use hobo_core::{Deployment, valid_host};
 use serde_json::{Value, json};
 use std::{
-    io::Write,
+    io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
 };
 
@@ -53,9 +53,50 @@ pub fn remote(host: &str, command: &str) -> Result<Command> {
     Ok(c)
 }
 
-pub fn probe_command(mode: &str, port: u16) -> String {
-    let src = STANDARD.encode(include_bytes!("probe.py"));
-    format!("python3 -I -c 'import base64;exec(base64.b64decode(\"{src}\"))' {mode} {port}")
+fn shell(script: &str) -> String {
+    format!("bash -c '{}' hobo", script.replace('\'', r#"'\''"#))
+}
+pub fn guard_command(port: u16) -> String {
+    format!("{} guard {port}", shell(include_str!("probe.sh")))
+}
+fn diagnostic(bytes: &[u8], port: bool, verify: bool) -> Result<Value> {
+    let mut fields = std::str::from_utf8(bytes)?.split_terminator('\0');
+    let mut field = || fields.next().context("incomplete SSH probe");
+    let mut data =
+        json!({"system":"Linux","user":field()?,"arch":field()?,"shell":field()?,"tools":{}});
+    for name in [
+        "git",
+        "gpg",
+        "ssh-keygen",
+        "bash",
+        "gpgconf",
+        "timeout",
+        "sha256sum",
+    ] {
+        data["tools"][name] = json!(field()?.parse::<bool>()?);
+    }
+    for name in ["ssh_agent", "signing_profile"] {
+        data[name] = json!(field()?.parse::<bool>()?);
+    }
+    if port {
+        let mut listeners = vec![];
+        for line in field()?.lines() {
+            let columns = line.split_whitespace().collect::<Vec<_>>();
+            ensure!(columns.len() == 3, "invalid TCP listener");
+            listeners.push(
+                json!({"scope":columns[0],"uid":columns[1].parse::<u32>()?,"family":columns[2]}),
+            );
+        }
+        data["listeners"] = json!(listeners);
+        data["loopback_owned"] = json!(field()?.parse::<bool>()?);
+        data["tcp"] = json!(field()?.parse::<bool>()?);
+    }
+    if verify {
+        data["tools"]["curl"] = json!(field()?.parse::<bool>()?);
+        data["https"] = json!(field()?.parse::<bool>()?);
+    }
+    ensure!(fields.next().is_none(), "unexpected output from SSH probe");
+    Ok(data)
 }
 pub fn probe(
     host: &str,
@@ -66,19 +107,65 @@ pub fn probe(
         protocol.is_none() || port.is_some(),
         "no proxy port configured"
     );
-    let script = probe_command(protocol.map_or("probe", |v| v.scheme()), port.unwrap_or(0));
+    let script = format!(
+        "{} {} {}",
+        shell(include_str!("probe.sh")),
+        protocol.map_or("probe", |p| p.scheme()),
+        port.unwrap_or_default()
+    );
     let out = remote(host, &script)?.output()?;
     ensure!(
         out.status.success(),
-        "SSH probe failed; check host key, login, Linux and Python 3"
+        "SSH probe failed; check host key, login, Linux, Bash and awk"
     );
-    let mut data: Value = serde_json::from_slice(&out.stdout)?;
-    ensure!(
-        data["system"] == "Linux" && data["tools"]["python3"] == true,
-        "target requires Linux and Python 3.9+"
-    );
+    let mut data = diagnostic(&out.stdout, port.is_some(), protocol.is_some())?;
     data["target"] = json!(host);
     Ok(data)
+}
+
+fn helper(arch: &str) -> Result<&'static [u8]> {
+    match arch {
+        #[cfg(hobo_embedded)]
+        "x86_64" => Ok(include_bytes!(env!("HOBO_x86_64"))),
+        #[cfg(hobo_embedded)]
+        "aarch64" | "arm64" => Ok(include_bytes!(env!("HOBO_aarch64"))),
+        #[cfg(not(hobo_embedded))]
+        "x86_64" | "aarch64" | "arm64" => {
+            bail!("missing Linux helpers; build the complete CLI with cargo xtask build")
+        }
+        _ => bail!("expected x86_64 or aarch64 Linux"),
+    }
+}
+fn send(cmd: &mut Command, request: &Value) -> Result<Value> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut reader = BufReader::new(child.stdout.take().context("missing SSH output")?);
+    let sent = (|| -> Result<()> {
+        let mut input = child.stdin.take().context("missing SSH input")?;
+        let mut arch = String::new();
+        reader.read_line(&mut arch)?;
+        ensure!(
+            !arch.is_empty(),
+            "cannot start target; check SSH trust and Linux"
+        );
+        let bytes = helper(arch.trim())?;
+        writeln!(input, "{} {}", bytes.len(), crate::vault::hash(bytes))?;
+        input.write_all(bytes)?;
+        serde_json::to_writer(input, request)?;
+        Ok(())
+    })();
+    if let Err(e) = sent {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let parsed = serde_json::from_reader(reader);
+    let status = child.wait()?;
+    let response:Value=parsed.context("invalid target response; check Linux architecture, coreutils and executable home permissions")?;
+    if let Some(error) = response["error"].as_str() {
+        bail!("target: {error}");
+    }
+    ensure!(status.success(), "target helper failed");
+    Ok(response)
 }
 pub fn execute(
     host: Option<&str>,
@@ -89,42 +176,60 @@ pub fn execute(
     alternate: bool,
 ) -> Result<Value> {
     if let Some(p) = profile {
-        p.validate()?
+        p.validate()?;
     }
     let request = json!({"action":action,"profile":profile,"plan":plan,"authorize":authorize,"alternate":alternate});
-    let body = format!(
-        "{}\nimport base64\nentry(json.loads(base64.b64decode('{}')))\n",
-        include_str!("target.py"),
-        STANDARD.encode(serde_json::to_vec(&request)?)
-    );
-    let mut c = if let Some(h) = host {
-        remote(h, "python3 -I -")?
+    let response = if let Some(h) = host {
+        send(
+            &mut remote(h, &shell(include_str!("bootstrap.sh")))?,
+            &request,
+        )?
     } else {
-        ensure!(cfg!(target_os = "linux"), "local setup requires Linux");
-        let mut c = Command::new("python3");
-        c.args(["-I", "-"]);
-        c
+        #[cfg(target_os = "linux")]
+        {
+            hobo_target::execute(request)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        bail!("local setup requires Linux")
     };
-    let mut child = c
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let sent = child
-        .stdin
-        .take()
-        .context("stdin")?
-        .write_all(body.as_bytes());
-    let result = child.wait_with_output()?;
-    sent.context("failed to send deployment")?;
-    let response: Value = serde_json::from_slice(&result.stdout)
-        .context("no valid target response; check SSH trust and Python 3")?;
-    if let Some(error) = response["error"].as_str() {
-        bail!("target: {error}")
-    }
     ensure!(
-        result.status.success() && response["changes"].is_array() && response["plan"].is_string(),
-        "deployment failed"
+        response["changes"].is_array() && response["plan"].is_string(),
+        "invalid target response"
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_probe() {
+        let data = [
+            "alice",
+            "x86_64",
+            "bash",
+            "true",
+            "false",
+            "true",
+            "true",
+            "false",
+            "true",
+            "true",
+            "false",
+            "true",
+            "loopback 123 tcp",
+            "true",
+            "true",
+            "true",
+            "false",
+            "",
+        ]
+        .join("\0");
+        let d = diagnostic(data.as_bytes(), true, true).unwrap();
+        assert_eq!(d["listeners"][0]["uid"], 123);
+        assert_eq!(d["tools"]["gpg"], false);
+        assert_eq!(d["https"], false);
+        assert!(diagnostic(b"banner", false, false).is_err());
+        assert!(helper("other").is_err());
+    }
 }

@@ -98,7 +98,7 @@ impl Tunnel {
             "-R",
             &format!("127.0.0.1:{remote}:127.0.0.1:{local}"),
             &m.host,
-            &target::probe_command("guard", remote),
+            &target::guard_command(remote),
         ]);
         command.stdin(Stdio::piped()).stdout(Stdio::null());
         Ok(Self {

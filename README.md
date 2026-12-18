@@ -4,13 +4,21 @@ Portable development identity for SSH-accessible Linux machines. **Early develop
 
 ## Develop
 
-Build with stable Rust and `cargo build --locked`. Run `cargo test --workspace --locked` and, on Linux, `python3 tests/target_test.py`. The latter generates disposable keys in temporary home directories.
+Build a complete controller with stable Rust, Cargo and rustup. From the workspace root run:
 
-Run `python3 tests/install_test.py target/debug/hobo` (Windows uses `python` and `hobo.exe`) to test the candidate installer without contacting GitHub or changing PATH. The root installers are templates. Release packaging pins each copy to its exact tag. Until a release is published, build from source.
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+cargo xtask build --release
+cargo test --workspace --locked
+```
+
+`cargo xtask build` builds both static Linux helpers with rust-lld and embeds them in the native CLI. Add `--release` for an optimized controller. A plain `cargo build` is for development only and omits the remote deployment helpers. Linux local setup links the same Rust implementation directly.
+
+On Linux, run `cargo build --locked --bin hobo-target` and `bash tests/target.sh` for disposable account tests (requires jq, Git, OpenSSH and GnuPG). The loopback SSH suite runs only in Linux CI. Run `cargo xtask install-test target/release/hobo` (append `.exe` on Windows) to test the installer offline without changing PATH. The root installers are templates. Release packaging pins each copy to its exact tag. Until a release is published, build from source.
 
 ## First deployment
 
-Use a trusted SSH alias with a verified host key and working non-interactive authentication. The controller needs Git and OpenSSH. The Linux account needs Python 3.9+, Git, Bash and, for signing, GnuPG. No remote Hobo install is required.
+Use a trusted SSH alias with a verified host key and working non-interactive authentication. The controller needs Git and OpenSSH. Linux x64 and ARM64 targets need Git, Bash, awk, standard GNU coreutils and, for signing, GnuPG. No remote Hobo install is required. For planning, applying and restoring, the controller sends the matching helper over the authenticated SSH connection. A private temporary directory under the target home must allow execution. The bootstrap checks SHA-256 before running the helper and removes it on exit. Even a preview transfers the helper, but writes no managed configuration.
 
 ```sh
 hobo collect
@@ -34,7 +42,7 @@ Cleanup pauses synchronization until an explicit `deploy --apply`. A failed `rem
 
 When rotating a managed login key, deploy the replacement with `--apply --authorize`. Both keys remain usable. Verify a separate connection using the new key, preview retirement with `deploy dev --alternate-login`, then repeat with `--apply --authorize`. Previously installed or restricted keys outside the managed block remain untouched.
 
-`hobo proxy` and `collect` list unauthenticated loopback proxies from environment variables and Windows Internet Settings. Local ports stay on the controller. `hobo proxy --check` and `hobo daemon dev --auto` verify the selected candidate with an HTTPS HEAD request to github.com. Multiple candidates require selection or an explicit port. HTTP CONNECT is the default. Use `add dev --proxy 17897 --proxy-kind socks5` for SOCKS5 with proxy-side DNS or `--proxy-kind https` for a TLS proxy with a locally trusted certificate for 127.0.0.1. Remote HTTPS and SOCKS5 checks require curl. Applications must support the selected scheme.
+`hobo proxy` and `collect` list unauthenticated loopback proxies from environment variables and Windows Internet Settings. Local ports stay on the controller. `hobo proxy --check` and `hobo daemon dev --auto` verify the selected candidate with an HTTPS HEAD request to github.com. Multiple candidates require selection or an explicit port. HTTP CONNECT is the default. Use `add dev --proxy 17897 --proxy-kind socks5` for SOCKS5 with proxy-side DNS or `--proxy-kind https` for a TLS proxy with a locally trusted certificate for 127.0.0.1. All remote HTTPS connectivity checks require curl. Applications must support the selected scheme.
 
 ```sh
 hobo daemon dev --local-port 7897

@@ -45,29 +45,30 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
       - name: Exercise target in temporary homes
         if: runner.os == 'Linux'
-        run: python3 tests/target_test.py
-      - name: Validate release rules without publishing
-        if: runner.os == 'Linux'
-        run: python3 tests/release_test.py
-      - name: Exercise a real SSH session and proxy reconnect on loopback
-        if: runner.os == 'Linux'
-        timeout-minutes: 4
         run: |
-          cargo build --locked --bin hobo
-          ssh-agent python3 tests/ssh_e2e.py
+          cargo build --locked --bin hobo-target --example loopback
+          bash tests/target.sh
       - name: Exercise two controllers in pseudo-terminals
         if: runner.os == 'Linux'
         timeout-minutes: 6
-        run: python3 tests/controller_pty.py
+        run: cargo test --locked -p hobo-cli --test controller_pty -- --ignored
+      - name: Embed Linux helpers in the native CLI
+        shell: bash
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo xtask build
+      - name: Exercise a real SSH session and proxy reconnect on loopback
+        if: runner.os == 'Linux'
+        timeout-minutes: 4
+        run: ssh-agent bash tests/ssh.sh
       - name: Exercise the candidate installer offline
         shell: bash
         run: |
-          cargo build --bin hobo --locked
           if [[ "$RUNNER_OS" == Windows ]]; then
-            python tests/install_test.py target/debug/hobo.exe
+            cargo xtask install-test target/debug/hobo.exe
           else
             sh -n install.sh
-            python3 tests/install_test.py target/debug/hobo
+            cargo xtask install-test target/debug/hobo
           fi
   msrv:
     runs-on: ubuntu-24.04
@@ -78,6 +79,7 @@ jobs:
           persist-credentials: false
       - name: Build all targets on the declared minimum Rust version
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["rust-version"])')
+          version=$(awk -F'"' '/^rust-version = / {print $2; exit}' Cargo.toml)
+          test -n "$version"
           rustup toolchain install "$version" --profile minimal
           cargo +"$version" build --workspace --all-targets --locked

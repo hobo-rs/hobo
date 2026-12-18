@@ -1170,6 +1170,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "hobo-core",
+ "hobo-target",
  "keyring",
  "reqwest",
  "serde",
@@ -1178,6 +1179,19 @@ dependencies = [
  "ssh-key",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "hobo-target"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hobo-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -3434,6 +3448,17 @@ checksum = "ec1cdab258fb55c0da61328dc52c8764709b249011b2cad0454c72f0bf10a1f6"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "semver",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

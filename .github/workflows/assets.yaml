@@ -6,8 +6,10 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/assets.yaml'
-      - 'scripts/package.py'
-      - 'tests/install_test.py'
+      - 'xtask/**'
+      - 'crates/target/**'
+      - 'crates/platform/build.rs'
+      - '.cargo/config.toml'
       - 'install.sh'
       - 'install.ps1'
 
@@ -53,14 +55,13 @@ jobs:
           set -euo pipefail
           rustup toolchain install stable --profile minimal --target "$TARGET"
           rustc +stable -Vv
-          cargo +stable build --locked --release --bin hobo --target "$TARGET"
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo xtask build --release --target "$TARGET"
           bin="target/$TARGET/release/hobo"
-          py=python3
-          if [[ $RUNNER_OS == Windows ]]; then bin="$bin.exe"; py=python; fi
-          tag=$(cargo +stable metadata --locked --format-version 1 --no-deps | "$py" -c 'import json,sys; print("v"+next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="hobo-cli"))' | tr -d '\r')
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$tag" = "$GITHUB_REF_NAME"; fi
-          "$py" scripts/package.py pack dist --archive "$ARCHIVE" --binary "$bin"
-          "$py" tests/install_test.py "$bin" --tag "$tag" --archive "dist/$ARCHIVE"
+          if [[ "$RUNNER_OS" == Windows ]]; then bin="$bin.exe"; fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "v$("$bin" --version | cut -d' ' -f2 | tr -d '\r')" = "$GITHUB_REF_NAME"; fi
+          cargo xtask candidate "$bin" "$ARCHIVE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-${{ matrix.target }}
@@ -82,9 +83,8 @@ jobs:
           path: dist
       - name: Assemble the final inventory
         run: |
-          tag=$(python3 -c 'import tomllib;print("v"+tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
-          python3 scripts/package.py assemble dist --tag "$tag"
-          python3 scripts/package.py verify dist
+          cargo xtask assemble
+          cargo xtask verify
           cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -110,7 +110,5 @@ jobs:
       - name: Verify checksum consumption with the entire inventory
         shell: bash
         run: |
-          py=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
-          "$py" scripts/package.py verify dist
-          "$py" tests/install_test.py --release dist
+          cargo xtask verify
+          cargo xtask smoke

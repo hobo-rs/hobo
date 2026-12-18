@@ -1,5 +1,5 @@
 /target/
-__pycache__/
+/dist/
 *.age
 .env
 .hobo/
