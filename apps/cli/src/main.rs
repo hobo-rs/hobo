@@ -1,26 +1,20 @@
 mod identity;
+mod ui;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use hobo_core::{Deployment, Machine, Profile, slug, valid_host};
 use hobo_platform::{local, target, tunnels};
 use serde_json::{Value, json};
 use std::{
-    io::{IsTerminal, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
 #[derive(Parser)]
 #[command(version, about = "Manage a portable development identity over SSH")]
 struct Cli {
-    /// Emit one machine-readable result
-    #[arg(long, global = true)]
-    json: bool,
-    /// Suppress colors and symbols
-    #[arg(long, global = true)]
-    plain: bool,
-    /// Never prompt
-    #[arg(long, global = true)]
-    no_input: bool,
+    #[command(flatten)]
+    output: ui::Output,
     #[command(subcommand)]
     command: Action,
 }
@@ -187,7 +181,7 @@ fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
     f.write_all(&serde_json::to_vec_pretty(&data)?)?;
     Ok(json!({"exported":name,"file":path}))
 }
-fn execute(action: Action, interactive: bool) -> Result<Value> {
+fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
     use Action::*;
     match action {
         Connect {
@@ -223,7 +217,9 @@ fn execute(action: Action, interactive: bool) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             while running.load(Ordering::Relaxed) {
                 for t in &mut tasks {
-                    if let Some(event) = t.tick()? {
+                    if let Some(event) = t.tick()?
+                        && !quiet
+                    {
                         eprintln!("{}  {event}", t.alias)
                     }
                 }
@@ -362,53 +358,43 @@ fn execute(action: Action, interactive: bool) -> Result<Value> {
         }
     }
 }
-fn render(value: &Value, plain: bool) -> String {
-    let color = !plain
-        && std::io::stdout().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var("TERM").as_deref() != Ok("dumb");
-    let mut lines = vec![];
-    if let Some(map) = value.as_object() {
-        for (k, v) in map {
-            if v.is_null() {
-                continue;
-            }
-            let key = if color {
-                format!("\x1b[36m{k}\x1b[0m")
-            } else {
-                k.clone()
-            };
-            let s = v
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string());
-            lines.push(format!("{key:<14}  {}", s.replace(char::is_control, " ")));
-        }
-    }
-    lines.join("\n")
-}
+
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
-    let (status, data, code) = match execute(
-        cli.command,
-        !cli.json
-            && !cli.no_input
-            && std::io::stdin().is_terminal()
-            && std::io::stderr().is_terminal(),
-    ) {
-        Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
-        Ok(v) => ("ok", v, 0),
-        Err(e) => ("error", json!({"error":e.to_string()}), 1),
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        if e.exit_code()==2 && std::env::args_os().skip(1).take_while(|s|s!="--").any(|s|s=="--json") {
+            println!("{}",json!({"schema":1,"status":"error","exitCode":2,"result":{"error":"invalid arguments","kind":format!("{:?}",e.kind())}}));
+            std::process::exit(2)
+        }
+        e.exit()
+    });
+    let out = cli.output;
+    let stage = match &cli.command {
+        Action::Deploy { .. } | Action::Sync { .. } | Action::Setup { .. } => {
+            Some("Checking deployment")
+        }
+        Action::Restore { .. } | Action::Clean { .. } | Action::Remove { .. } => {
+            Some("Checking managed files")
+        }
+        Action::Doctor { .. } => Some("Checking target"),
+        Action::Diff { .. } => Some("Preparing preview"),
+        Action::Collect { .. } => Some("Collecting public settings"),
+        _ => None,
     };
-    if cli.json {
+    let (status, data, code) =
+        match out.run(stage, || execute(cli.command, out.interactive(), out.quiet)) {
+            Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
+            Ok(v) => ("ok", v, 0),
+            Err(e) => ("error", json!({"error":e.to_string()}), 1),
+        };
+    if out.json {
         println!(
             "{}",
             json!({"schema":1,"status":status,"exitCode":code,"result":data})
         )
     } else if code == 1 {
-        eprintln!("{}", render(&data, cli.plain))
+        eprintln!("{}", out.render(&data, status))
     } else {
-        println!("{}", render(&data, cli.plain))
+        println!("{}", out.render(&data, status))
     }
     code.into()
 }

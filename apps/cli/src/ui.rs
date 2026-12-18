@@ -1,0 +1,165 @@
+use clap::{Args, ValueEnum};
+use serde_json::Value;
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use terminal_size::{Height, Width, terminal_size};
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Args)]
+pub struct Output {
+    /// Emit a single JSON result and disable interaction
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Suppress colors, symbols and animation
+    #[arg(long, global = true)]
+    plain: bool,
+    /// Never read input
+    #[arg(long, global = true)]
+    no_input: bool,
+    #[arg(long, global = true)]
+    no_motion: bool,
+    #[arg(long, global = true)]
+    no_progress: bool,
+    #[arg(long, global = true, conflicts_with = "verbose")]
+    pub quiet: bool,
+    /// Show static stage timings
+    #[arg(long, global = true)]
+    verbose: bool,
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: Color,
+}
+
+fn terminal() -> bool {
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && std::env::var_os("CI").is_none()
+}
+
+fn wide() -> bool {
+    matches!(terminal_size(), Some((Width(60..), Height(8..))))
+}
+
+impl Output {
+    pub fn interactive(&self) -> bool {
+        !self.no_input && !self.json && terminal()
+    }
+    fn decorated(&self) -> bool {
+        !self.plain && terminal() && std::env::var("TERM").as_deref() != Ok("dumb")
+    }
+    pub fn run<T>(&self, stage: Option<&'static str>, work: impl FnOnce() -> T) -> T {
+        let Some(label) = stage.filter(|_| !self.quiet && !self.json && !self.no_progress) else {
+            return work();
+        };
+        let start = Instant::now();
+        if self.verbose || self.no_motion || !self.decorated() || !wide() {
+            if self.verbose || terminal() {
+                eprintln!("... {label}")
+            }
+            let result = work();
+            if self.verbose {
+                eprintln!("    {label}  {:.2}s", start.elapsed().as_secs_f32())
+            }
+            return result;
+        }
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                let mut delay = Duration::from_millis(200);
+                let mut drew = false;
+                for frame in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+                    .into_iter()
+                    .cycle()
+                {
+                    if rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) || !wide() {
+                        break;
+                    }
+                    let _ = write!(io::stderr(), "\r{frame}  {label}");
+                    drew = true;
+                    delay = Duration::from_millis(100);
+                }
+                if drew {
+                    let _ = write!(io::stderr(), "\r\x1b[2K");
+                }
+            });
+            let result = work();
+            drop(tx);
+            result
+        })
+    }
+    pub fn render(&self, data: &Value, status: &str) -> String {
+        let fancy = self.decorated();
+        let color = fancy
+            && match self.color {
+                Color::Never => false,
+                Color::Always => true,
+                Color::Auto => std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
+            };
+        let mut lines = Vec::new();
+        if fancy {
+            let (icon, tint) = match status {
+                "ok" => ("✓", 32),
+                "partial" => ("!", 33),
+                _ => ("×", 31),
+            };
+            lines.push(paint(&format!("{icon}  hobo  {status}"), color, tint));
+        }
+        rows(data, 0, color, &mut lines);
+        lines.join("\n")
+    }
+}
+fn paint(s: &str, color: bool, tint: u8) -> String {
+    if color {
+        format!("\x1b[{tint}m{s}\x1b[0m")
+    } else {
+        s.to_owned()
+    }
+}
+fn clean(s: &str) -> String {
+    s.replace(
+        |c: char| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'),
+        " ",
+    )
+}
+fn rows(v: &Value, depth: usize, color: bool, lines: &mut Vec<String>) {
+    let indent = "  ".repeat(depth);
+    match v {
+        Value::Object(map) => {
+            let width = map.keys().map(|k| k.width()).max().unwrap_or(0);
+            for (k, val) in map.iter().filter(|(_, v)| !v.is_null()) {
+                let key = paint(&clean(k), color, if k == "error" { 31 } else { 36 });
+                if val.is_object() || val.is_array() {
+                    lines.push(format!("{indent}{key}"));
+                    rows(val, depth + 1, color, lines);
+                } else {
+                    let pad = " ".repeat(width - k.width() + 2);
+                    lines.push(format!("{indent}{key}{pad}{}", scalar(val)));
+                }
+            }
+        }
+        Value::Array(a) if a.is_empty() => lines.push(format!("{indent}(none)")),
+        Value::Array(a) => {
+            for (i, item) in a.iter().enumerate() {
+                if i != 0 && item.is_object() {
+                    lines.push(String::new())
+                }
+                rows(item, depth, color, lines)
+            }
+        }
+        _ => lines.push(format!("{indent}- {}", scalar(v))),
+    }
+}
+fn scalar(v: &Value) -> String {
+    v.as_str().map(clean).unwrap_or_else(|| v.to_string())
+}
