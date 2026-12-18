@@ -50,11 +50,13 @@ fn check_windows_path(shell: &str, file: &Path, dir: &Path, dest: &Path) -> Resu
             & $env:INSTALLER -Dir $env:DEST -DryRun
             & $env:INSTALLER -Dir $env:DEST -NoPath
             if ($env:Path -ne $start -or $env:HOBO_TEST_USER_PATH -ne 'C:\UserBin') { throw 'Unexpected PATH change' }
+            # The runner's TEMP may use an 8.3 alias. The installer stores the full path.
+            $expectedDir = [IO.Path]::GetFullPath($env:DEST)
             foreach ($scenario in 'first', 'repeat', 'stale session') {
                 if ($scenario -eq 'stale session') { $env:Path = $start }
                 & $env:INSTALLER -Dir $env:DEST
-                if ($env:Path -ne "$start;$env:DEST") { throw "Bad session PATH on $scenario" }
-                if ($env:HOBO_TEST_USER_PATH -ne "C:\UserBin;$env:DEST") { throw "Bad user PATH on $scenario" }
+                if ($env:Path -ne "$start;$expectedDir") { throw "Bad session PATH on $scenario" }
+                if ($env:HOBO_TEST_USER_PATH -ne "C:\UserBin;$expectedDir") { throw "Bad user PATH on $scenario" }
                 hobo --version
                 if ($LASTEXITCODE) { throw 'Cannot run hobo in this session' }
             }
@@ -135,7 +137,8 @@ fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
     run(&[dry], true)?;
     ensure!(!dest.exists(), "dry run changed the destination");
     if windows {
-        check_windows_path(shell, &file, dir, &base.join("PATH 测试"))?;
+        // Exercise path normalization even on hosts without short file names.
+        check_windows_path(shell, &file, dir, &base.join(".").join("PATH 测试"))?;
     }
     run(&[version, "v00.1.0"], false)?;
     run(&[version, "v99.3.7"], false)?;
