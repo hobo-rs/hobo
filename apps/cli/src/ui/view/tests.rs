@@ -13,6 +13,21 @@ fn probe() -> Value {
 }
 
 #[test]
+fn checks_report_only_measured_results() {
+    let mut d = json!({"target":"fedora","failed":0,"checks":{"mode":"signing","ssh":"verified","gpg":"verified","github":"skipped","commit":"verified","tag":"verified","fingerprint":"ABC"}});
+    let text = show("test", &d);
+    assert!(text.contains("Checks passed") && text.contains("ABC") && !text.contains("GitHub"));
+    d["checks"]["commit"] = json!("failed");
+    d["checks"]["tag"] = json!("skipped");
+    d["failed"] = json!(2);
+    let text = show("test", &d);
+    assert!(
+        text.contains("Check required")
+            && text.contains("Skipped")
+            && !text.contains("matches the profile key")
+    );
+}
+#[test]
 fn distinguish_tcp_https_and_agent_access() {
     let mut d = probe();
     assert_eq!(
@@ -25,7 +40,7 @@ fn distinguish_tcp_https_and_agent_access() {
         "✓  root@fedora  /  SSH connected\n│  System    Linux x86_64  /  bash\n│  Proxy     HTTP 127.0.0.1:17897  HTTPS verified\n│  Signing   No Hobo signing key deployed\n└  hobo diff fedora"
     );
     d["ssh_forward"] = json!(true);
-    assert!(show("doctor", &d).contains("Forward   SSH"));
+    assert!(show("doctor", &d).contains("Session   SSH"));
 }
 #[test]
 fn actionable_issues() {

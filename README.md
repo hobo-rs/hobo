@@ -68,6 +68,19 @@ The session menu defaults to a shell without forwarding. Use `--no-forward`, `--
 
 On Windows, run directly in PowerShell. With forwarding selected, Hobo uses Git for Windows in Program Files or the local Programs directory. For SSH it starts a temporary agent, loads the key matching the profile's public key from `.ssh` or `.ssh/hobo`, checks its fingerprint and stops the agent on session exit. On Unix, load the needed keys into your existing SSH agent. Pass `--ssh PATH` to manage the SSH binary and agent yourself.
 
+### Check a trusted target
+
+```sh
+hobo doctor dev --check-proxy --check-agents
+hobo test dev
+```
+
+Plain `doctor` does not forward agents. `--check-agents` grants a fresh, short-lived session. It checks for the expected public key with ssh-add and asks the restricted GPG agent to respond without signing. Agent availability alone cannot establish whether signing is unlocked.
+
+`test` needs both profile keys and a deployed signing configuration. After approval it opens its own forwarding session, creates a temporary repository without hooks, makes an empty commit and annotated tag without forcing signatures, and verifies both against the configured GPG fingerprint. Unlock the local key if prompted. A valid signature can coexist with unknown owner trust in the temporary keyring. Hobo leaves your trust settings unchanged. The repository is removed on exit. No push occurs.
+
+Select the GitHub check or add `--github` to authenticate to github.com from the target. This requires a previously verified host key and uses the selected agent identity. For unattended use, `hobo test dev --approve --json` explicitly authorizes forwarding and test signatures. Add `--github` only when that external authentication is intended.
+
 `status` reports local supervision and whether Hobo is holding SSH or GPG forwarding sessions. It cannot infer whether a key is unlocked. `status --live` also checks the target, remote TCP listeners and pending changes. Only `doctor dev --check-proxy` tests an HTTPS request. Use `--verbose` for expanded machine and sync results.
 
 ## Controller sync

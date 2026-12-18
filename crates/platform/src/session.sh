@@ -1,6 +1,17 @@
 set -eu
 dir=$1
-test -O "$dir" && test -S "$dir/forward" || exit 1
+test -O "$dir" && test -d "$dir" && test ! -L "$dir" || exit 1
+test -S "$dir/forward" || exit 1
+sock=
+cleanup(){
+  if [[ -n $sock && -L $sock && $(readlink "$sock") == "$dir/forward" ]]; then
+    unlink "$sock" 2>/dev/null || :
+    gpgconf --remove-socketdir 2>/dev/null || :
+  fi
+  rm -rf -- "$dir"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP TERM
 umask 077
 export GNUPGHOME="$dir/gnupg"
 mkdir "$GNUPGHOME"
@@ -12,13 +23,7 @@ case "$sock" in
   *) echo "No isolated GPG socket available" >&2; exit 1 ;;
 esac
 ln -s "$dir/forward" "$sock"
-cleanup(){
-  unlink "$sock" 2>/dev/null || :
-  gpgconf --remove-socketdir 2>/dev/null || :
-  rm -rf -- "$dir"
-}
-trap cleanup EXIT
-trap 'exit 130' HUP TERM
+# HOBO_CHECK
 if [ ! -f "$HOME/.config/hobo/signing.gpg" ]; then
   echo 'No managed signing key. Deploy a signing profile before signing.' >&2
 fi

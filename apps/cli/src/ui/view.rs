@@ -132,6 +132,18 @@ impl Screen {
             }
         } else if d["registered"].is_string() {
             self.probe(&d["probe"], &field(d, "registered"), true);
+        } else if cmd == "test" {
+            let ok = d["failed"] == 0;
+            let label = if ok {
+                "Checks passed"
+            } else {
+                "Check required"
+            };
+            self.title(
+                if ok { Done } else { Warn },
+                &format!("{}  /  {label}", field(d, "target")),
+            );
+            self.checks(&d["checks"]);
         } else if cmd == "doctor" {
             self.probe(d, alias.unwrap_or_default(), false);
         } else if d.get("unsynced").is_some() {
@@ -152,6 +164,53 @@ impl Screen {
         Some(self.finish())
     }
 
+    fn checks(&mut self, d: &Value) {
+        for (key, label, success, help) in [
+            (
+                "ssh",
+                "SSH",
+                "Profile key available",
+                "Check SSH_AUTH_SOCK and the selected key",
+            ),
+            (
+                "gpg",
+                "GPG",
+                "Agent responding",
+                "Check the GPG extra socket and GNUPGHOME",
+            ),
+            (
+                "github",
+                "GitHub",
+                "Authenticated",
+                "Check the host key, account access and network",
+            ),
+            (
+                "commit",
+                "Commit",
+                "Signed and verified",
+                "Check signing settings, deployed key and local unlock",
+            ),
+            (
+                "tag",
+                "Tag",
+                "Signed and verified",
+                "Check tag.gpgSign and local unlock",
+            ),
+        ] {
+            match d[key].as_str() {
+                Some("verified") => self.row(label, &format!("{}  {success}", self.icon(Done))),
+                Some("failed") => self.row(label, &format!("{}  {help}", self.icon(Fail))),
+                Some("skipped") if matches!(key, "commit" | "tag") && d["mode"] == "signing" => {
+                    self.row(label, "Skipped")
+                }
+                _ => {}
+            }
+        }
+        if d["commit"] == "verified" || d["tag"] == "verified" {
+            self.row("GPG key", &field(d, "fingerprint"));
+            self.note("Signature matches the profile key. Local owner trust is separate.");
+        }
+    }
     fn probe(&mut self, d: &Value, name: &str, added: bool) {
         let host = field(d, "target");
         let user = field(d, "user");
@@ -222,17 +281,19 @@ impl Screen {
             }
             if d["signing_profile"] == false {
                 self.row("Signing", "No Hobo signing key deployed");
-            } else if d["gpg_forward"] != true {
+            } else if d["gpg_forward"] != true && d["checks"]["gpg"] != "verified" {
                 self.row("Signing", "Public key present, no Hobo GPG session");
             }
             if let Some(session) = session(d) {
-                self.row("Forward", session);
+                self.row("Session", session);
             }
+            self.checks(&d["checks"]);
         }
         let mut hint = None;
         let mut missing = vec![];
         for issue in issues {
             match issue["code"].as_str() {
+                Some("SSH_AGENT_FAILED" | "GPG_AGENT_FAILED") => {}
                 Some("MISSING_TOOL") => missing.push(field(issue, "tool")),
                 Some("UNSAFE_LISTENER") => self
                     .warn("Check the listener owner and SSH GatewayPorts before using this port."),

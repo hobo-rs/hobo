@@ -90,6 +90,9 @@ ssh demo true
 git init -q --bare "$base/fixture.git"
 git config --global user.name 'Hobo CI'
 git config --global user.email demo@example.org
+export GNUPGHOME="$HOME/test-keyring"
+mkdir -m700 "$GNUPGHOME"
+: >"$GNUPGHOME/common.conf"
 gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Hobo CI <demo@example.org>' ed25519 sign 1d
 fp=$(gpg --with-colons --list-keys | awk -F: '$1=="fpr"{print $10;exit}')
 git config --global user.signingkey "$fp"
@@ -129,6 +132,8 @@ hobo service start demo --local-port "$upstream"
 wait_for available "$reverse"
 if "$bin" --json service start demo --local-port "$upstream"; then exit 1; fi
 hobo doctor demo | jq -e '.loopback_owned'
+hobo doctor demo --check-agents | jq -e '.checks.ssh=="verified" and .checks.gpg=="verified"'
+hobo test demo --approve | jq -e '.failed==0 and .checks.commit=="verified" and .checks.tag=="verified" and .checks.github=="skipped"'
 # Only this PTY represents an interactive user. Keep CI set for unattended calls.
 env -u CI script -qefc "'$bin' connect demo --agent --gpg '$extra' --ttl 40" /dev/null </dev/null
 test -s "$remote/forwarded-path"

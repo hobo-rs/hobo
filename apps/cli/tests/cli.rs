@@ -57,6 +57,27 @@ fn summaries_keep_diagnostics_and_machine_output_separate() {
 }
 
 #[test]
+fn signing_tests_require_approval_before_ssh() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("profile.json"),
+        r#"{"schema":1,"identity":{"name":"Example","email":"x@example.org"},"machines":{"demo":{"host":"example.invalid"}}}"#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hobo"))
+        .env("HOBO_HOME", dir.path())
+        .env("PATH", dir.path())
+        .args(["--json", "test", "demo", "--github"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        result["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("requires approval")
+    );
+}
+
+#[test]
 fn no_secret_prompt_on_pipe() {
     let (ok, value) = invoke(&["init", "gh:example/test"]);
     assert!(!ok);

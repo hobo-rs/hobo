@@ -32,7 +32,11 @@ printf '%s\0' "$(id -un)" "$(uname -m)" "${SHELL##*/}"
 for tool in git gpg ssh-keygen bash gpgconf timeout sha256sum; do
     if command -v "$tool" >/dev/null; then printf '%s\0' true; else printf '%s\0' false; fi
 done
-if [[ -n ${SSH_AUTH_SOCK:-} ]]; then printf '%s\0' true; else printf '%s\0' false; fi
+if [[ -S ${SSH_AUTH_SOCK:-} ]] && timeout 3 ssh-add -l >/dev/null 2>&1; then
+    printf '%s\0' true
+else
+    printf '%s\0' false
+fi
 if [[ -f $HOME/.config/hobo/signing.gpg ]]; then printf '%s\0' true; else printf '%s\0' false; fi
 if ((port)); then
     tcp=false

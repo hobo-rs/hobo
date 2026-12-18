@@ -132,7 +132,11 @@ reject req restore
 grep -q 17897 .bashrc
 
 new_home
-trap 'gpgconf --kill gpg-agent || :; rm -rf -- "$base"' EXIT
+# A disposable HOME can still share the user's default keyboxd runtime socket.
+export GNUPGHOME="$HOME/test-keyring"
+mkdir -m700 "$GNUPGHOME"
+: >"$GNUPGHOME/common.conf"
+trap 'gpgconf --kill gpg-agent || :; gpgconf --remove-socketdir 2>/dev/null || :; rm -rf -- "$base"' EXIT
 gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Test <dev@example.org>' ed25519 sign 1d
 fp=$(gpg --with-colons --list-keys | awk -F: '$1=="fpr"{print $10;exit}')
 profile=$(jq --arg fingerprint "$fp" --arg public "$(gpg --armor --export "$fp")" \

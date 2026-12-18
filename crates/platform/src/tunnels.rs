@@ -151,20 +151,27 @@ impl Drop for Tunnel {
         }
     }
 }
-pub fn connect(
+fn session(
     alias: &str,
     m: &Machine,
     forward: &crate::agents::Forward,
-    ttl: Option<u64>,
-) -> Result<()> {
+    checks: Option<&str>,
+) -> Result<Session> {
     let mut cmd = forward.ssh(&m.host, true)?;
-    let _ssh = grant(alias, "ssh", forward.agent)?;
-    let _gpg = grant(alias, "gpg", forward.extra.is_some())?;
-    cmd.arg("-tt");
+    let ssh = grant(alias, "ssh", forward.agent)?;
+    let gpg = grant(alias, "gpg", forward.extra.is_some())?;
+    if checks.is_some() {
+        cmd.args(["-T", "-o", "BatchMode=yes"]);
+    } else {
+        cmd.arg("-tt");
+    }
     if let Some(path) = &forward.extra {
         dedicated(&m.host, forward.bin.as_deref())?;
-        let output = forward
-            .ssh(&m.host, false)?
+        let mut setup = forward.ssh(&m.host, false)?;
+        if checks.is_some() {
+            setup.args(["-o", "BatchMode=yes"]);
+        }
+        let output = setup
             .args([
                 "-T",
                 "-o",
@@ -184,6 +191,14 @@ pub fn connect(
             "unexpected SSH response"
         );
         let script = include_str!("session.sh")
+            .replace(
+                "# HOBO_CHECK",
+                if checks.is_some() {
+                    concat!(include_str!("verify.sh"), "\nexit 0\n")
+                } else {
+                    ""
+                },
+            )
             .replace("\r\n", "\n")
             .replace('\'', "'\\''");
         cmd.args([
@@ -192,12 +207,111 @@ pub fn connect(
             "-R",
             &format!("{dir}/forward:{path}"),
             &m.host,
-            &format!("bash -c '{script}' hobo {dir}"),
+            &format!("bash -c '{script}' hobo {dir} {}", checks.unwrap_or("")),
         ]);
     } else {
         cmd.args(["-o", "ClearAllForwardings=yes", &m.host]);
+        if let Some(args) = checks {
+            let script = include_str!("verify.sh")
+                .replace("\r\n", "\n")
+                .replace('\'', "'\\''");
+            cmd.arg(format!("bash -c '{script}' hobo - {args}"));
+        }
     }
-    let mut child = cmd.spawn()?;
+    Ok(Session {
+        cmd,
+        _ssh: ssh,
+        _gpg: gpg,
+    })
+}
+
+struct Session {
+    cmd: Command,
+    _ssh: Option<File>,
+    _gpg: Option<File>,
+}
+pub enum Check {
+    Agents,
+    Signing { github: bool },
+}
+pub fn check(
+    alias: &str,
+    m: &Machine,
+    id: &hobo_core::Identity,
+    mode: Check,
+) -> Result<serde_json::Value> {
+    ensure!(m.state.active(), "target is paused or pending removal");
+    id.validate()?;
+    let ssh = crate::controller::fingerprint(id)?;
+    let gpg = id
+        .signing
+        .as_ref()
+        .map(|s| s.fingerprint.to_ascii_uppercase());
+    let kind = match mode {
+        Check::Agents => "agents",
+        Check::Signing { github } => {
+            ensure!(
+                ssh.is_some() && gpg.is_some(),
+                "test requires SSH and GPG public keys in the profile"
+            );
+            if github { "github" } else { "signing" }
+        }
+    };
+    ensure!(
+        ssh.is_some() || gpg.is_some(),
+        "no public keys in the profile"
+    );
+    let forward = crate::agents::Forward::prepare(
+        id,
+        ssh.is_some(),
+        gpg.as_ref().map(|_| "auto".to_owned()),
+        None,
+    )?;
+    let args = format!(
+        "{} {} {kind}",
+        ssh.as_deref().unwrap_or("-"),
+        gpg.as_deref().unwrap_or("-")
+    );
+    let mut session = session(alias, m, &forward, Some(&args))?;
+    let out = session.cmd.output()?;
+    ensure!(
+        out.status.success(),
+        "agent session failed; check SSH authentication and socket forwarding"
+    );
+    let mut data = check_result(&out.stdout)?;
+    data["mode"] = if matches!(mode, Check::Agents) {
+        "agents"
+    } else {
+        "signing"
+    }
+    .into();
+    if let Some(fp) = gpg {
+        data["fingerprint"] = fp.into();
+    }
+    Ok(data)
+}
+fn check_result(bytes: &[u8]) -> Result<serde_json::Value> {
+    let mut data = serde_json::json!({});
+    let mut rows = std::str::from_utf8(bytes)?.lines();
+    for key in ["ssh", "gpg", "github", "commit", "tag"] {
+        let status = rows.next().context("incomplete agent check")?;
+        ensure!(
+            matches!(status, "verified" | "failed" | "skipped"),
+            "invalid agent check result"
+        );
+        data[key] = status.into();
+    }
+    ensure!(rows.next().is_none(), "unexpected agent check output");
+    Ok(data)
+}
+pub fn connect(
+    alias: &str,
+    m: &Machine,
+    forward: &crate::agents::Forward,
+    ttl: Option<u64>,
+) -> Result<()> {
+    let mut session = session(alias, m, forward, None)?;
+    let mut child = session.cmd.spawn()?;
     let start = Instant::now();
     let status = if let Some(seconds) = ttl {
         loop {
@@ -220,6 +334,13 @@ pub fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_partial_or_unrecognized_checks() {
+        assert!(check_result(b"verified\nverified\n").is_err());
+        assert!(check_result(b"other\nverified\nskipped\nskipped\nskipped\n").is_err());
+        let result = check_result(b"failed\nverified\nskipped\nskipped\nskipped\n").unwrap();
+        assert_eq!(result["ssh"], "failed");
+    }
     #[test]
     fn exited_child_is_reaped_and_replaced() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

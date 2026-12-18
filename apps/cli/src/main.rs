@@ -160,12 +160,25 @@ enum Action {
         #[arg(long)]
         live: bool,
     },
+    /// Test agent forwarding and automatic Git signing in a temporary repository
+    Test {
+        name: String,
+        /// Also authenticate to github.com using a known host key
+        #[arg(long)]
+        github: bool,
+        /// Allow forwarding and two test signatures without prompting
+        #[arg(long)]
+        approve: bool,
+    },
     /// Check SSH, dependencies and loopback TCP reachability
     Doctor {
         name: String,
         /// Test HTTPS to github.com through the remote loopback proxy
         #[arg(long)]
         check_proxy: bool,
+        /// Temporarily forward the configured agents to this trusted target
+        #[arg(long)]
+        check_agents: bool,
     },
 }
 fn lookup<'a>(p: &'a Profile, alias: &str) -> Result<&'a Machine> {
@@ -675,7 +688,56 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             }
             Ok(json!({"machines":rows}))
         }
-        Doctor { name, check_proxy } => {
+        Test {
+            name,
+            mut github,
+            approve,
+        } => {
+            let p = profile()?;
+            let m = lookup(&p, &name)?;
+            if !approve {
+                ensure!(
+                    out.interactive(),
+                    "test requires approval to forward agents and sign a temporary commit and tag; use --approve for trusted targets"
+                );
+                let prompt = format!(
+                    "Forward agents to {} and sign a temporary commit and tag?",
+                    m.host
+                );
+                if github {
+                    ensure!(
+                        out.confirm(&format!("{prompt} Also authenticate to github.com?"))?,
+                        "cancelled"
+                    );
+                } else {
+                    let choice = out.select(
+                        &prompt,
+                        &[
+                            "Cancel".into(),
+                            "Test SSH and GPG signing".into(),
+                            "Also authenticate to github.com".into(),
+                        ],
+                        0,
+                    )?;
+                    ensure!(choice != 0, "cancelled");
+                    github = choice == 2;
+                }
+            }
+            let checks = out.run(
+                Some(&format!("Testing {name} / unlock GPG locally if prompted")),
+                || tunnels::check(&name, m, &p.identity, tunnels::Check::Signing { github }),
+            )?;
+            let failed = ["ssh", "gpg", "commit", "tag", "github"]
+                .iter()
+                .filter(|&&k| (k != "github" || github) && checks[k] != "verified")
+                .count();
+            Ok(json!({"target":name,"checks":checks,"failed":failed}))
+        }
+        Doctor {
+            name,
+            check_proxy,
+            check_agents,
+        } => {
             let p = profile()?;
             let m = lookup(&p, &name)?;
             let mut probe = target::probe(&m.host, m.proxy, check_proxy.then_some(m.proxy_kind))?;
@@ -692,6 +754,15 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             }
             probe["target"] = json!(m.host);
             let mut issues = Vec::new();
+            if check_agents {
+                let checks = tunnels::check(&name, m, &p.identity, tunnels::Check::Agents)?;
+                for (k, code) in [("ssh", "SSH_AGENT_FAILED"), ("gpg", "GPG_AGENT_FAILED")] {
+                    if checks[k] == "failed" {
+                        issues.push(json!({"code":code}));
+                    }
+                }
+                probe["checks"] = checks;
+            }
             for (tool, value) in probe["tools"].as_object().context("invalid probe")? {
                 if value == false
                     && (p.identity.signing.is_some() || !matches!(tool.as_str(), "gpg" | "gpgconf"))
@@ -729,6 +800,7 @@ fn main() -> std::process::ExitCode {
     // Keep the registered name for guidance even when SSH uses a different host.
     let alias = match &cli.command {
         Action::Connect { name, .. }
+        | Action::Test { name, .. }
         | Action::Doctor { name, .. }
         | Action::Deploy { name, .. }
         | Action::Clean { name, .. }
