@@ -82,18 +82,27 @@ def exercise(tmp, release, tag, shell):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
-    cli.add_argument("binary", type=Path)
+    cli.add_argument("binary", type=Path,nargs="?")
+    cli.add_argument("--archive",type=Path)
     cli.add_argument("--tag")
     cli.add_argument("--release", type=Path)
     args = cli.parse_args()
-    tag = args.tag or "v" + subprocess.check_output([args.binary, "--version"], text=True).strip().split()[1]
+    if args.release:
+        tag=(args.release/"install.sh").read_text().split("tag='",1)[1].split("'",1)[0]
+    else:
+        tag = args.tag or "v" + subprocess.check_output([args.binary, "--version"], text=True).strip().split()[1]
     with tempfile.TemporaryDirectory() as d:
         base = Path(d)
         dest = base / "release"
         if args.release:
             shutil.copytree(args.release, dest)
         else:
-            package(dest, asset, args.binary)
+            if args.archive:
+                dest.mkdir()
+                asset=args.archive.name
+                shutil.copy2(args.archive,dest/asset)
+            else:
+                package(dest, asset, args.binary)
             scripts(dest, tag)
             (dest / "SHA256SUMS").write_bytes(manifest(dest, [asset, "install.sh", "install.ps1"]))
         for shell in (["pwsh", "powershell"] if windows else ["sh"]):
