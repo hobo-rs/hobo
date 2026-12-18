@@ -26,7 +26,7 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>> {
         out.status.success(),
         "{} failed: {}",
         cmd.get_program().to_string_lossy(),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out.stderr).trim_end()
     );
     Ok(out.stdout)
 }
@@ -129,26 +129,170 @@ fn check_ref(sha: &str) -> Result<()> {
     );
     Ok(())
 }
+fn create_draft(sha: &str) -> Result<Value> {
+    let body = format!(
+        "Commit {sha}. Native x64 and ARM64 binaries for Windows, macOS and Linux (glibc).\nDownload install.sh or install.ps1. Verify with SHA256SUMS and gh attestation verify. No Authenticode signing or macOS notarization."
+    );
+    let data = output(Command::new("gh").args([
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{REPO}/releases"),
+        "-f",
+        &format!("tag_name={TAG}"),
+        "-f",
+        &format!("target_commitish={sha}"),
+        "-f",
+        &format!("name=Hobo {TAG}"),
+        "-f",
+        &format!("body={body}"),
+        "-F",
+        "draft=true",
+        "-F",
+        &format!("prerelease={}", TAG.contains('-')),
+        "-F",
+        "generate_release_notes=true",
+    ]))?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+#[derive(Debug, PartialEq)]
+struct Release {
+    id: u64,
+    draft: bool,
+}
+
+impl Release {
+    fn parse(data: &Value, sha: &str) -> Result<Self> {
+        let id = data["id"]
+            .as_u64()
+            .filter(|&id| id != 0)
+            .context("invalid release ID")?;
+        let draft = data["draft"].as_bool().context("missing draft status")?;
+        ensure!(
+            data["tag_name"] == TAG && data["prerelease"] == TAG.contains('-'),
+            "release {id} metadata mismatch for {TAG}"
+        );
+        ensure!(
+            !draft || data["target_commitish"] == sha,
+            "draft {id} target mismatch"
+        );
+        Ok(Self { id, draft })
+    }
+
+    fn select(
+        releases: &[Value],
+        sha: &str,
+        create: impl FnOnce() -> Result<Value>,
+    ) -> Result<Self> {
+        let mut matches = releases.iter().filter(|r| r["tag_name"] == TAG);
+        if let Some(existing) = matches.next() {
+            ensure!(
+                matches.next().is_none(),
+                "multiple releases for {TAG}, inspect drafts before retrying"
+            );
+            return Self::parse(existing, sha);
+        }
+        // The list may lag behind a successful POST. Never repeat the write or
+        // rediscover the new draft by tag.
+        let data = create().context("draft creation failed, inspect GitHub before retrying")?;
+        let release = Self::parse(&data, sha)?;
+        ensure!(release.draft, "expected a new draft for {TAG}");
+        Ok(release)
+    }
+
+    fn read(
+        &self,
+        sha: &str,
+        mut fetch: impl FnMut(u64) -> Result<Value>,
+        ready: impl Fn(&Value) -> Result<bool>,
+        mut sleep: impl FnMut(std::time::Duration),
+    ) -> Result<Value> {
+        let id = self.id;
+        let mut delays = [1, 2, 4, 8].into_iter();
+        loop {
+            let error = match fetch(id) {
+                Ok(data) => {
+                    ensure!(Self::parse(&data, sha)? == *self, "release {id} changed");
+                    if ready(&data)? {
+                        return Ok(data);
+                    }
+                    anyhow::anyhow!("uploaded assets are not all visible")
+                }
+                Err(error) => error,
+            };
+            let Some(delay) = delays.next() else {
+                return Err(error).with_context(|| format!("release {id} not ready after 5 reads"));
+            };
+            eprintln!("Release {id}: {error}, retrying read in {delay}s");
+            sleep(std::time::Duration::from_secs(delay));
+        }
+    }
+}
+
+fn upload(id: u64, dist: &Path, name: &str) -> Result<()> {
+    // Only the fixed inventory names are accepted, never a URL from the response.
+    ensure!(
+        ARCHIVES.contains(&name) || SCRIPTS.contains(&name) || name == SUMS,
+        "unexpected asset name"
+    );
+    let url = format!("https://uploads.github.com/repos/{REPO}/releases/{id}/assets?name={name}");
+    let data = output(
+        Command::new("gh")
+            .args([
+                "api",
+                "--method",
+                "POST",
+                &url,
+                "-H",
+                "Content-Type: application/octet-stream",
+                "--input",
+            ])
+            .arg(dist.join(name)),
+    )
+    .with_context(|| format!("uploading {name} to draft {id}"))?;
+    let asset: Value = serde_json::from_slice(&data)?;
+    ensure!(
+        asset["name"] == name && asset["state"] == "uploaded",
+        "unexpected upload response for {name}"
+    );
+    Ok(())
+}
+
+fn asset_ids<'a>(
+    release: &'a Value,
+    expected: &BTreeMap<String, String>,
+) -> Result<BTreeMap<&'a str, u64>> {
+    let mut ids = BTreeMap::new();
+    for asset in release["assets"].as_array().context("missing assets")? {
+        let name = asset["name"].as_str().context("missing asset name")?;
+        let id = asset["id"].as_u64().context("missing asset ID")?;
+        ensure!(
+            expected.contains_key(name) && ids.insert(name, id).is_none(),
+            "unexpected or duplicate asset: {name}"
+        );
+        ensure!(asset["state"] == "uploaded", "asset not uploaded: {name}");
+    }
+    Ok(ids)
+}
+
 fn missing(
     release: &Value,
     expected: &BTreeMap<String, String>,
     download: impl Fn(u64) -> Result<Vec<u8>>,
 ) -> Result<Vec<String>> {
-    let mut remaining = expected.clone();
-    for asset in release["assets"].as_array().context("missing assets")? {
-        let name = asset["name"].as_str().context("missing asset name")?;
-        let checksum = remaining
-            .remove(name)
-            .context("unexpected or duplicate asset")?;
+    let ids = asset_ids(release, expected)?;
+    for (&name, &id) in &ids {
         ensure!(
-            asset["state"] == "uploaded"
-                && hash(&download(
-                    asset["id"].as_u64().context("missing asset ID")?
-                )?) == checksum,
+            hash(&download(id)?) == expected[name],
             "asset conflict: {name}"
         );
     }
-    Ok(remaining.into_keys().collect())
+    Ok(expected
+        .keys()
+        .filter(|name| !ids.contains_key(name.as_str()))
+        .cloned()
+        .collect())
 }
 fn verify_download(path: &str, expected: &str) -> Result<()> {
     let data = output(Command::new("curl").args([
@@ -174,40 +318,18 @@ fn publish(sha: &str) -> Result<()> {
     inventory(dist, true)?;
     let expected = assets(dist)?;
     check_ref(sha)?;
-    let list = || -> Result<Vec<Value>> {
-        let pages: Vec<Vec<Value>> = serde_json::from_slice(&output(Command::new("gh").args([
-            "api",
-            "--paginate",
-            "--slurp",
-            &format!("repos/{REPO}/releases?per_page=100"),
-        ]))?)?;
-        Ok(pages.into_iter().flatten().collect())
-    };
-    let mut releases = list()?;
+    let pages: Vec<Vec<Value>> = serde_json::from_slice(&output(Command::new("gh").args([
+        "api",
+        "--paginate",
+        "--slurp",
+        &format!("repos/{REPO}/releases?per_page=100"),
+    ]))?)?;
+    let releases = pages.into_iter().flatten().collect::<Vec<_>>();
     let prerelease = TAG.contains('-');
     let mut latest = promote(TAG, &releases);
-    if !releases.iter().any(|r| r["tag_name"] == TAG) {
-        let mut cmd = Command::new("gh");
-        cmd.args(["release","create",TAG,"--repo",REPO,"--draft","--target",sha,"--verify-tag","--generate-notes",
-            "--notes",&format!("Commit {sha}. Native x64 and ARM64 binaries for Windows, macOS and Linux (glibc).\nDownload install.sh or install.ps1. Verify with SHA256SUMS and gh attestation verify. No Authenticode signing or macOS notarization."),
-            "--title",&format!("Hobo {TAG}")]);
-        if prerelease {
-            cmd.arg("--prerelease");
-        }
-        output(&mut cmd)?;
-        releases = list()?;
-    }
-    let matches: Vec<_> = releases.iter().filter(|r| r["tag_name"] == TAG).collect();
-    ensure!(matches.len() == 1, "missing or ambiguous release");
-    let endpoint = format!(
-        "releases/{}",
-        matches[0]["id"].as_u64().context("invalid release ID")?
-    );
-    let release = api(&endpoint)?;
-    ensure!(
-        release["tag_name"] == TAG && release["prerelease"] == prerelease,
-        "unexpected metadata"
-    );
+    let release = Release::select(&releases, sha, || create_draft(sha))?;
+    let fetch = |id| api(&format!("releases/{id}"));
+    let data = release.read(sha, fetch, |_| Ok(true), std::thread::sleep)?;
     let download = |id| {
         output(Command::new("gh").args([
             "api",
@@ -216,28 +338,25 @@ fn publish(sha: &str) -> Result<()> {
             &format!("repos/{REPO}/releases/assets/{id}"),
         ]))
     };
-    let files = missing(&release, &expected, download)?;
-    if release["draft"] == true {
-        ensure!(release["target_commitish"] == sha, "draft target mismatch");
-        if !files.is_empty() {
-            output(
-                Command::new("gh")
-                    .args(["release", "upload", TAG, "--repo", REPO])
-                    .args(files.iter().map(|n| dist.join(n))),
-            )?;
+    let files = missing(&data, &expected, download)?;
+    if release.draft {
+        for name in files {
+            upload(release.id, dist, &name)?;
         }
-        let final_draft = api(&endpoint)?;
+        let final_draft = release.read(
+            sha,
+            fetch,
+            |data| Ok(asset_ids(data, &expected)?.len() == expected.len()),
+            std::thread::sleep,
+        )?;
         ensure!(
-            final_draft["draft"] == true
-                && final_draft["target_commitish"] == sha
-                && final_draft["tag_name"] == TAG
-                && missing(&final_draft, &expected, download)?.is_empty(),
-            "incomplete or changed draft"
+            missing(&final_draft, &expected, download)?.is_empty(),
+            "incomplete draft"
         );
         check_ref(sha)?;
-        output(Command::new("gh").args([
+        let published = output(Command::new("gh").args([
             "api",
-            &format!("repos/{REPO}/{endpoint}"),
+            &format!("repos/{REPO}/releases/{}", release.id),
             "--method",
             "PATCH",
             "-F",
@@ -247,6 +366,11 @@ fn publish(sha: &str) -> Result<()> {
             "-f",
             &format!("make_latest={latest}"),
         ]))?;
+        let result = Release::parse(&serde_json::from_slice(&published)?, sha)?;
+        ensure!(
+            result.id == release.id && !result.draft,
+            "unexpected publication response"
+        );
     } else {
         ensure!(files.is_empty(), "incomplete published release");
         latest = !prerelease && api("releases/latest")?["tag_name"] == TAG;
@@ -306,6 +430,100 @@ mod tests {
         assert!(!promote("v2.0.0-rc.2", &releases));
         assert!(!promote("v1.8.0", &releases));
     }
+    fn draft() -> Value {
+        json!({"id":42, "draft":true, "tag_name":TAG, "prerelease":TAG.contains('-'),
+            "target_commitish":"sha", "assets":[]})
+    }
+
+    #[test]
+    fn stale_list_and_delayed_assets() {
+        let release = Release::select(&[], "sha", || Ok(draft())).unwrap();
+        let expected = BTreeMap::from([("one".into(), hash(b"1"))]);
+        let mut complete = draft();
+        complete["assets"] = json!([{"name":"one","id":7,"state":"uploaded"}]);
+        let mut responses = [
+            Err(anyhow::anyhow!("HTTP 404")),
+            Ok(draft()),
+            Ok(complete.clone()),
+        ]
+        .into_iter();
+        let mut waits = vec![];
+        let data = release
+            .read(
+                "sha",
+                |id| {
+                    assert_eq!(id, 42);
+                    responses.next().unwrap()
+                },
+                |data| Ok(asset_ids(data, &expected)?.len() == expected.len()),
+                |d| waits.push(d.as_secs()),
+            )
+            .unwrap();
+        assert_eq!(data, complete);
+        assert_eq!(waits, [1, 2]);
+    }
+
+    #[test]
+    fn read_has_a_limit_and_rejects_changed_drafts_immediately() {
+        let release = Release::parse(&draft(), "sha").unwrap();
+        let mut attempts = 0;
+        assert!(
+            release
+                .read(
+                    "sha",
+                    |_| {
+                        attempts += 1;
+                        bail!("unavailable")
+                    },
+                    |_| Ok(true),
+                    |_| {}
+                )
+                .is_err()
+        );
+        assert_eq!(attempts, 5);
+        for (key, value) in [
+            ("id", json!(43)),
+            ("draft", json!(false)),
+            ("target_commitish", json!("wrong")),
+            ("tag_name", json!("wrong")),
+            ("prerelease", json!(!TAG.contains('-'))),
+        ] {
+            let mut changed = draft();
+            changed[key] = value;
+            assert!(
+                release
+                    .read(
+                        "sha",
+                        |_| Ok(changed.clone()),
+                        |_| Ok(true),
+                        |_| panic!("unexpected retry")
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn resume_only_unambiguous_releases() {
+        let never_create = || panic!("unexpected create");
+        let existing = draft();
+        assert!(
+            Release::select(std::slice::from_ref(&existing), "sha", never_create)
+                .unwrap()
+                .draft
+        );
+        assert!(Release::select(&[draft(), draft()], "sha", never_create).is_err());
+        assert!(Release::select(&[draft()], "wrong", never_create).is_err());
+        let mut published = draft();
+        published["draft"] = json!(false);
+        assert!(
+            !Release::select(std::slice::from_ref(&published), "sha", never_create)
+                .unwrap()
+                .draft
+        );
+        assert!(Release::select(&[], "sha", || Ok(published)).is_err());
+    }
+
     #[test]
     fn never_overwrite() {
         let release = json!({"assets":[{"id":1,"name":"one","state":"uploaded"}]});
@@ -315,6 +533,10 @@ mod tests {
             ["two"]
         );
         assert!(missing(&release, &expected, |_| Ok(b"new".to_vec())).is_err());
+        let item = &release["assets"][0];
+        let duplicate = json!({"assets":[item,item]});
+        assert!(asset_ids(&duplicate, &expected).is_err());
+        assert!(asset_ids(&release, &BTreeMap::new()).is_err());
     }
     #[test]
     fn reject_untrusted_signer() {
