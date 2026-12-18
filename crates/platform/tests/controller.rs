@@ -55,11 +55,20 @@ fn rotation_keeps_existing_key_and_rejects_mismatch() {
 #[test]
 #[cfg(target_os = "linux")]
 fn verify_openpgp_pair_without_importing() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let run = |args: &[&str]| {
         let result = Command::new("gpg")
             .env("GNUPGHOME", dir.path())
-            .args(["--batch", "--no-options"])
+            .args([
+                "--no-options",
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+            ])
             .args(args)
             .output()
             .unwrap();
@@ -71,8 +80,6 @@ fn verify_openpgp_pair_without_importing() {
         String::from_utf8(result.stdout).unwrap()
     };
     run(&[
-        "--passphrase",
-        "",
         "--quick-generate-key",
         "Test <test@example.org>",
         "ed25519",
