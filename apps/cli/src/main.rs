@@ -237,7 +237,9 @@ fn apply(
         let mut signing = flags.accept_signing;
         if out.interactive() {
             report["mode"] = json!("preview");
-            eprintln!("{}", out.render(&report, "review"));
+            let mut preview = report.clone();
+            ui::sanitize(&mut preview);
+            eprintln!("{}", out.render(action, host, &preview, "review"));
             if report["login_change"] == true && !authorized {
                 authorized = out.confirm("Change login access for this account?")?;
             }
@@ -447,7 +449,15 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                 state: Lifecycle::Active,
             };
             p.target(&machine)?;
-            let probe = target::probe(&machine.host, proxy, None)?;
+            let mut probe = out.run(Some("Checking SSH and tools"), || {
+                target::probe(&machine.host, proxy, None)
+            })?;
+            if !out.json {
+                probe["proxy"] = json!(machine.proxy);
+                probe["proxy_kind"] = json!(machine.proxy_kind);
+                probe["login_key"] = json!(login_key);
+                probe["share_route"] = json!(share_route);
+            }
             p.machines.insert(alias.clone(), machine);
             local::save(&profile_file()?, &p)?;
             Ok(json!({"registered":alias,"probe":probe}))
@@ -466,9 +476,11 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
         Diff { name: Some(name) } => deploy(out, &profile()?, &name, &Changes::default()),
         Diff { name: None } => {
             let p = profile()?;
-            Ok(
-                json!({"unsynced":identity::dirty()?,"git":p.identity.name,"email":p.identity.email,"machines":p.machines.keys().collect::<Vec<_>>(),"fingerprint":p.identity.signing.map(|s|s.fingerprint)}),
-            )
+            let mut result = json!({"unsynced":identity::dirty()?,"git":p.identity.name,"email":p.identity.email,"machines":p.machines.keys().collect::<Vec<_>>(),"fingerprint":p.identity.signing.as_ref().map(|s|&s.fingerprint)});
+            if !out.json {
+                result["ssh_key"] = json!(hobo_platform::controller::fingerprint(&p.identity)?);
+            }
+            Ok(result)
         }
         Sync {
             name,
@@ -607,6 +619,10 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             let p = profile()?;
             let m = lookup(&p, &name)?;
             let mut probe = target::probe(&m.host, m.proxy, check_proxy.then_some(m.proxy_kind))?;
+            if !out.json {
+                probe["proxy"] = json!(m.proxy);
+                probe["proxy_kind"] = json!(m.proxy_kind);
+            }
             probe["supervised"] = json!(tunnels::active(&name)?);
             let (ssh, gpg) = tunnels::sessions(&name)?;
             probe["ssh_forward"] = json!(ssh);
@@ -650,6 +666,22 @@ fn main() -> std::process::ExitCode {
     let command = matches.subcommand_name().unwrap_or("hobo").to_owned();
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let out = cli.output;
+    // Keep the registered name for guidance even when SSH uses a different host.
+    let alias = match &cli.command {
+        Action::Connect { name, .. }
+        | Action::Doctor { name, .. }
+        | Action::Deploy { name, .. }
+        | Action::Clean { name, .. }
+        | Action::Restore { name, .. }
+        | Action::Remove { name, .. }
+        | Action::Export { name, .. }
+        | Action::Diff { name: Some(name) }
+        | Action::Sync {
+            name: Some(name), ..
+        } => Some(name.clone()),
+        _ => None,
+    }
+    .filter(|s| slug(s));
     let stage = match &cli.command {
         Action::Doctor { .. } => Some("Checking target"),
         Action::Status { live: true } => Some("Checking targets"),
@@ -668,9 +700,9 @@ fn main() -> std::process::ExitCode {
             json!({"schema":1,"command":command,"status":status,"exitCode":code,"result":data})
         )
     } else if code == 1 || code == 130 {
-        eprintln!("{}", out.render(&data, status))
+        eprintln!("{}", out.render(&command, alias.as_deref(), &data, status))
     } else {
-        println!("{}", out.render(&data, status))
+        println!("{}", out.render(&command, alias.as_deref(), &data, status))
     }
     code.into()
 }

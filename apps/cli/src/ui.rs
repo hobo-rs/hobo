@@ -1,3 +1,4 @@
+mod view;
 use clap::{Args, ValueEnum};
 use serde_json::Value;
 use std::{
@@ -33,7 +34,7 @@ pub struct Output {
     no_progress: bool,
     #[arg(long, global = true, conflicts_with = "verbose")]
     pub quiet: bool,
-    /// Show static stage timings
+    /// Expand diagnostic fields and show stage timings
     #[arg(long, global = true)]
     verbose: bool,
     #[arg(long, global = true, value_enum, default_value = "auto")]
@@ -113,7 +114,17 @@ impl Output {
                 Color::Auto => std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
             }
     }
-    pub fn render(&self, data: &Value, status: &str) -> String {
+    pub fn render(&self, command: &str, alias: Option<&str>, data: &Value, status: &str) -> String {
+        if !self.verbose
+            && let Some(text) = view::Screen::new(
+                self.decorated(),
+                self.colors(),
+                terminal_size().map_or(80, |(w, _)| w.0 as usize),
+            )
+            .summary(command, alias, data, status)
+        {
+            return text;
+        }
         let fancy = self.decorated();
         let color = self.colors();
         let mut lines = Vec::new();
