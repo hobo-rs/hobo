@@ -49,6 +49,12 @@ jobs:
       - name: Validate release rules without publishing
         if: runner.os == 'Linux'
         run: python3 tests/release_test.py
+      - name: Exercise a real SSH session and proxy reconnect on loopback
+        if: runner.os == 'Linux'
+        timeout-minutes: 4
+        run: |
+          cargo build --locked --bin hobo
+          ssh-agent python3 tests/ssh_e2e.py
       - name: Exercise the candidate installer offline
         shell: bash
         run: |
