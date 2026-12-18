@@ -164,13 +164,10 @@ impl Store {
             .user_agent(concat!("hobo/", env!("CARGO_PKG_VERSION")))
             .build()?;
         let base = format!("https://api.github.com/repos/{owner}/{repo}");
-        let info: Value = client
-            .get(&base)
-            .bearer_auth(&*token)
-            .send()?
-            .error_for_status()?
-            .json()?;
-        ensure!(info["private"] == true, "use a private GitHub repository");
+        Self::github(client, token, &base)
+    }
+    fn github(client: Client, token: Zeroizing<String>, base: &str) -> Result<Self> {
+        check_private(&client, base, &token)?;
         Ok(Self::GitHub {
             url: format!("{base}/contents/identity.age"),
             client,
@@ -180,6 +177,7 @@ impl Store {
     pub fn read(&self) -> Result<Option<(String, Vec<u8>)>> {
         match self {
             Self::File(path) => {
+                ensure!(!path.is_symlink(), "refusing a symlinked vault");
                 if !path.try_exists()? {
                     return Ok(None);
                 }
@@ -192,7 +190,7 @@ impl Store {
                 if response.status() == StatusCode::NOT_FOUND {
                     return Ok(None);
                 }
-                let file: Value = response.error_for_status()?.json()?;
+                let file = read_response(response)?;
                 ensure!(
                     file["type"] == "file"
                         && file["encoding"] == "base64"
@@ -204,6 +202,7 @@ impl Store {
                 );
                 let sha = file["sha"]
                     .as_str()
+                    .filter(|s| valid_sha(s))
                     .context("missing blob SHA")?
                     .to_string();
                 let data = STANDARD.decode(
@@ -212,11 +211,19 @@ impl Store {
                         .context("missing content")?
                         .replace('\n', ""),
                 )?;
+                ensure!(
+                    file["size"] == data.len() && !data.is_empty(),
+                    "incomplete vault response"
+                );
                 Ok(Some((sha, data)))
             }
         }
     }
     pub fn put(&self, expected: Option<&str>, bytes: &[u8]) -> Result<String> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= LIMIT,
+            "invalid vault size"
+        );
         match self {
             Self::File(path) => {
                 let lock = path.with_extension("age.lock");
@@ -236,26 +243,162 @@ impl Store {
                 Ok(hash(bytes))
             }
             Self::GitHub { url, client, token } => {
+                let base = url
+                    .strip_suffix("/contents/identity.age")
+                    .context("invalid vault location")?;
+                check_private(client, base, token)?;
+                ensure!(
+                    bytes.starts_with(b"age-encryption.org/v1\n"),
+                    "refusing plaintext upload"
+                );
                 let mut body = json!({"message":"sync encrypted Hobo identity","content":STANDARD.encode(bytes)});
                 if let Some(sha) = expected {
+                    ensure!(valid_sha(sha), "invalid vault revision");
                     body["sha"] = json!(sha)
                 }
                 let response = client.put(url).bearer_auth(&**token).json(&body).send()?;
                 if response.status() == StatusCode::CONFLICT {
                     bail!("concurrent change; pull first")
                 }
-                let result: Value = response.error_for_status()?.json()?;
+                let result = read_response(response)?;
+                ensure!(
+                    result["content"]["path"] == "identity.age",
+                    "unexpected upload response"
+                );
                 Ok(result["content"]["sha"]
                     .as_str()
+                    .filter(|s| valid_sha(s))
                     .context("missing new SHA")?
                     .into())
             }
         }
     }
 }
+fn valid_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn read_response(response: reqwest::blocking::Response) -> Result<Value> {
+    let status = response.status();
+    ensure!(
+        status.is_success(),
+        "GitHub request failed ({status}); check repository access"
+    );
+    let mut buf = Vec::new();
+    response
+        .take((2 * LIMIT + 1) as u64)
+        .read_to_end(&mut buf)?;
+    ensure!(buf.len() <= 2 * LIMIT, "oversized GitHub response");
+    Ok(serde_json::from_slice(&buf)?)
+}
+fn check_private(client: &Client, url: &str, token: &str) -> Result<()> {
+    let info = read_response(client.get(url).bearer_auth(token).send()?)?;
+    ensure!(info["private"] == true, "use a private GitHub repository");
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        thread,
+    };
+    fn fixture(responses: Vec<(u16, Value)>) -> (Result<Store>, thread::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/repos/demo/private",
+            listener.local_addr().unwrap()
+        );
+        let handle = thread::spawn(move || {
+            let mut requests = vec![];
+            for (code, data) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut input = BufReader::new(&stream);
+                let mut size = 0;
+                let mut auth = false;
+                loop {
+                    let mut line = String::new();
+                    assert!(input.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if line.trim() == "authorization: bearer fixture" {
+                        auth = true
+                    }
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap()
+                    }
+                }
+                assert!(auth);
+                let mut body = vec![0; size];
+                input.read_exact(&mut body).unwrap();
+                requests.push(body);
+                let result = data.to_string();
+                write!(&mut stream,"HTTP/1.1 {code} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",result.len()).unwrap();
+            }
+            requests
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap();
+        (
+            Store::github(client, Zeroizing::new("fixture".into()), &url),
+            handle,
+        )
+    }
+    #[test]
+    fn github_upload_is_encrypted_and_conditional() {
+        let p = serde_json::from_str(
+            r#"{"schema":1,"identity":{"name":"Demo","email":"demo@example.org"}}"#,
+        )
+        .unwrap();
+        let data = Snapshot::new(p).seal("synthetic passphrase").unwrap();
+        let private = (200, json!({"private":true}));
+        let sha = "a".repeat(40);
+        let file = json!({"path":"identity.age","type":"file","encoding":"base64","size":data.len(),"sha":sha,"content":STANDARD.encode(&data)});
+        let (store, server) = fixture(vec![
+            private.clone(),
+            (200, file.clone()),
+            private.clone(),
+            (200, json!({"content":file})),
+            private,
+            (409, json!({})),
+        ]);
+        let store = store.unwrap();
+        let (rev, bytes) = store.read().unwrap().unwrap();
+        assert_eq!(rev, sha);
+        assert_eq!(data, bytes);
+        assert_eq!(store.put(Some(&rev), &bytes).unwrap(), sha);
+        assert!(store.put(Some(&rev), &bytes).is_err());
+        let sent = server.join().unwrap();
+        let request: Value = serde_json::from_slice(&sent[3]).unwrap();
+        assert_eq!(request["sha"], sha);
+        let cipher = STANDARD
+            .decode(request["content"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(cipher, data);
+        assert!(!String::from_utf8_lossy(&cipher).contains("demo@example.org"));
+    }
+    #[test]
+    fn public_repo_and_unreadable_vault_fail_closed() {
+        let public = (200, json!({"private":false}));
+        let private = (200, json!({"private":true}));
+        let (store, server) = fixture(vec![public.clone()]);
+        assert!(store.is_err());
+        server.join().unwrap();
+        let (store, server) = fixture(vec![private, (403, json!({})), public]);
+        let store = store.unwrap();
+        assert!(store.read().is_err());
+        assert!(store.put(None, b"age-encryption.org/v1\n").is_err());
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
     #[test]
     fn authenticated_roundtrip() {
         let p =

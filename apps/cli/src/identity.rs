@@ -168,15 +168,20 @@ fn choose(out: &crate::ui::Output, link: &mut Link, pass: &str) -> Result<()> {
     if !link.preference.is_empty() {
         return Ok(());
     }
-    let choice = out.select(
-        "How should this controller remember the vault password?",
-        &[
-            "System keychain".into(),
-            "Only for this process".into(),
-            "Always ask".into(),
-        ],
-        1,
-    )?;
+    let choice = out
+        .select(
+            "How should this controller remember the vault password?",
+            &[
+                "System keychain".into(),
+                "Only for this process".into(),
+                "Always ask".into(),
+            ],
+            1,
+        )
+        .unwrap_or_else(|_| {
+            eprintln!("Snapshot synchronized. No password was saved.");
+            1
+        });
     link.preference = match choice {
         0 => match credential(&link.source).and_then(|e| Ok(e.set_password(pass)?)) {
             Ok(()) => "system",
