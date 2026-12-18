@@ -75,6 +75,17 @@ fn preview_preserves_authorization_and_action_boundaries() {
     assert!(show("remove", &d).contains("remove this registration"));
 }
 #[test]
+fn conflicts_are_visible_even_without_managed_changes() {
+    let mut d = json!({"mode":"preview","target":"fedora","changes":[],"conflicts":[".zshenv:6 may override SSH_AUTH_SOCK"]});
+    for files in [json!([]), json!([".bashrc"])] {
+        d["changes"] = files;
+        let text = show("diff", &d);
+        assert!(
+            text.contains(".zshenv:6") && !text.contains("--apply") && !text.contains("No changes")
+        );
+    }
+}
+#[test]
 fn alias_in_commands_and_no_second_apply_during_review() {
     let d = json!({"target":"dev@host","changes":[".bashrc"],"mode":"preview","proxy":17897,"proxy_kind":"socks5"});
     let text = show("diff", &d);

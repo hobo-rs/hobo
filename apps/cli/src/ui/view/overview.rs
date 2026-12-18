@@ -209,6 +209,7 @@ impl Screen {
             if matches!(icon, Fail) {
                 self.note(&self.text(&format!("   hobo doctor {name}"), 36));
             }
+            self.conflicts(row);
             if matches!(icon, Plan) {
                 self.access(row);
             }

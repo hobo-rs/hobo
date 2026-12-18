@@ -1,5 +1,6 @@
 //! Linux account changes. Only public deployment data crosses the SSH boundary.
 #![cfg(target_os = "linux")]
+mod conflicts;
 use anyhow::{Context, Result, bail, ensure};
 use hobo_core::Deployment;
 use serde::Deserialize;
@@ -450,9 +451,17 @@ pub fn execute(request: Value) -> Result<Value> {
             });
         }
     }
-    let token = hash(&serde_json::to_vec(&hashes)?);
+    let conflicts = if req.action == "deploy" {
+        conflicts::detect(&home, &before, &records, &parts)?
+    } else {
+        vec![]
+    };
+    let token = hash(&serde_json::to_vec(&(&hashes, &conflicts))?);
     let mut result = json!({"changes":changes,"files":files,"plan":token,"previous_logins":previous,
         "retiring_logins":dropped,"login_change":changes.contains(&AUTH),"signing_change":changes.contains(&RING)});
+    if !conflicts.is_empty() {
+        result["conflicts"] = json!(conflicts);
+    }
     if let Some(data) = parts.get(AUTH) {
         result["login_fingerprint"] = json!(fingerprint(std::str::from_utf8(data)?)?);
     }

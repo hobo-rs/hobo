@@ -35,6 +35,18 @@ apply(){
 reject(){ if "$@" >/dev/null; then echo "unexpected success: $1 $2" >&2; exit 1; fi; }
 current(){ req deploy | jq -e '.changes==[]' >/dev/null; }
 new_home
+printf '[user]\n name = private-example\n' >.gitconfig
+printf '# export SSH_AUTH_SOCK=commented\nif true; then export SSH_AUTH_SOCK=/stale; fi\n' >.zshenv
+check=$(req deploy)
+jq -e '(.conflicts|length)==2 and (.conflicts[0]|contains("user.name")) and (.conflicts[1]|contains(".zshenv:2"))' <<<"$check"
+if grep -qE 'private-example|/stale' <<<"$check"; then exit 1; fi
+echo '# clean' >.zshenv
+reject req deploy "$(jq -r .plan <<<"$check")"
+rm .gitconfig
+apply deploy
+req deploy | jq -e 'has("conflicts")|not'
+apply restore
+new_home
 printf '# before\n' >.bashrc
 apply deploy
 current

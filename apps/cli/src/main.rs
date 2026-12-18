@@ -39,6 +39,9 @@ struct Changes {
     /// Approve changes to the signing identity
     #[arg(long, requires = "apply")]
     accept_signing: bool,
+    /// Keep the reviewed unmanaged settings even if they overlap
+    #[arg(long, requires = "apply")]
+    accept_conflicts: bool,
 }
 #[derive(Subcommand)]
 enum Action {
@@ -241,11 +244,22 @@ fn apply(
     {
         let mut authorized = flags.authorize;
         let mut signing = flags.accept_signing;
+        let mut reviewed = flags.accept_conflicts;
+        let conflicts = report["conflicts"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
         if out.interactive() {
             report["mode"] = json!("preview");
             let mut preview = report.clone();
             ui::sanitize(&mut preview);
             eprintln!("{}", out.render(action, host, &preview, "review"));
+            if conflicts && !reviewed {
+                ensure!(
+                    out.confirm("Keep overlapping settings and deploy anyway?")?,
+                    "cancelled"
+                );
+                reviewed = true;
+            }
             if report["login_change"] == true && !authorized {
                 ensure!(
                     out.confirm("Change SSH login access for this account?")?,
@@ -263,6 +277,10 @@ fn apply(
                 signing = true;
             }
         }
+        ensure!(
+            !conflicts || reviewed,
+            "review unmanaged settings in the preview before using --accept-conflicts"
+        );
         ensure!(
             report["login_change"] != true || authorized,
             "review SSH changes first, then pass --authorize"
@@ -638,6 +656,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                                         false,
                                     )
                                 }) {
+                                    Ok(v) if v["conflicts"].is_array() => json!("check required"),
                                     Ok(v) if v["changes"].as_array().is_some_and(Vec::is_empty) => {
                                         json!("current")
                                     }

@@ -353,6 +353,11 @@ impl Screen {
         }
     }
 
+    fn conflicts(&mut self, d: &Value) {
+        for issue in list(d, "conflicts").iter().filter_map(Value::as_str) {
+            self.warn(issue);
+        }
+    }
     fn access(&mut self, d: &Value) {
         if d["login_change"] == true {
             if let Some(fp) = d["login_fingerprint"].as_str() {
@@ -394,7 +399,12 @@ impl Screen {
             _ => "Deployment",
         };
         if files.is_empty() && !matches!(op, "remove" | "clean" | "restore") {
-            self.title(Done, &format!("{target}  /  No changes"));
+            if !list(d, "conflicts").is_empty() {
+                self.title(Warn, &format!("{target}  /  Check unmanaged settings"));
+                self.conflicts(d);
+            } else {
+                self.title(Done, &format!("{target}  /  No changes"));
+            }
             return;
         }
         let summary = if files.is_empty() {
@@ -413,6 +423,7 @@ impl Screen {
                 &format!("{target}  /  {action} preview  /  {summary}"),
             );
         }
+        self.conflicts(d);
         let changed = |path: &str| files.iter().any(|v| v == path);
         if !applied && changed(".gitconfig") && d["git"].is_object() {
             self.row(
@@ -469,7 +480,9 @@ impl Screen {
                 self.warn("Verify another login before retiring access.");
             }
         }
-        if !review && !applied && alias.is_some() && list(d, "retiring_logins").is_empty() {
+        if !applied && !list(d, "conflicts").is_empty() {
+            self.note("Review these settings first. Hobo preserves unmanaged lines.");
+        } else if !review && !applied && alias.is_some() && list(d, "retiring_logins").is_empty() {
             self.next(&format!("hobo {op} {name} --apply"));
         }
     }
