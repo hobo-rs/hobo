@@ -1,0 +1,334 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use hobo_core::{Deployment, Machine, Profile, slug, valid_host};
+use hobo_platform::{local, target};
+use serde_json::{Value, json};
+use std::{
+    io::{IsTerminal, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Parser)]
+#[command(version, about = "Manage a portable development identity over SSH")]
+struct Cli {
+    /// Emit one machine-readable result
+    #[arg(long, global = true)]
+    json: bool,
+    /// Suppress colors and symbols
+    #[arg(long, global = true)]
+    plain: bool,
+    /// Never prompt
+    #[arg(long, global = true)]
+    no_input: bool,
+    #[command(subcommand)]
+    command: Action,
+}
+#[derive(Args, Default)]
+struct Changes {
+    /// Write after a fresh preview. Without this flag only plan.
+    #[arg(long)]
+    apply: bool,
+    /// Approve changes to authorized_keys
+    #[arg(long, requires = "apply")]
+    authorize: bool,
+    /// Confirm a working alternative login before removing managed access
+    #[arg(long, requires = "authorize")]
+    alternate_login: bool,
+    /// Approve changes to the signing identity
+    #[arg(long, requires = "apply")]
+    accept_signing: bool,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Collect Git settings and public keys into a local profile
+    Collect {
+        #[arg(long)]
+        ssh_public: Option<PathBuf>,
+    },
+    /// Register a trusted SSH destination without modifying the server
+    Add {
+        host: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        proxy: Option<u16>,
+        #[arg(long)]
+        login_key: bool,
+    },
+    /// Export the filtered public target bundle
+    Export {
+        name: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Preview or apply a local Linux target bundle
+    Setup {
+        file: PathBuf,
+        #[command(flatten)]
+        changes: Changes,
+    },
+    /// Inspect a target or the local candidate
+    Diff { name: Option<String> },
+    /// Preview or apply a target
+    Deploy {
+        name: String,
+        #[command(flatten)]
+        changes: Changes,
+    },
+    /// Sync one or all registered targets
+    Sync {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        changes: Changes,
+    },
+    /// Remove only managed blocks and files
+    Clean {
+        name: String,
+        #[command(flatten)]
+        changes: Changes,
+    },
+    /// Restore the original state of managed settings
+    Restore {
+        name: String,
+        #[command(flatten)]
+        changes: Changes,
+    },
+    /// Clean and then forget an online target
+    Remove {
+        name: String,
+        #[command(flatten)]
+        changes: Changes,
+    },
+    /// List registered targets
+    Status,
+    /// Check SSH, dependencies and loopback TCP reachability
+    Doctor { name: String },
+}
+fn lookup<'a>(p: &'a Profile, alias: &str) -> Result<&'a Machine> {
+    p.machines.get(alias).context("unknown machine")
+}
+fn profile_file() -> Result<PathBuf> {
+    Ok(local::dir()?.join("profile.json"))
+}
+fn profile() -> Result<Profile> {
+    let p: Profile = local::read(&profile_file()?).context("run hobo collect first")?;
+    p.validate()?;
+    Ok(p)
+}
+fn apply(
+    host: Option<&str>,
+    action: &str,
+    p: Option<&Deployment>,
+    flags: &Changes,
+) -> Result<Value> {
+    let mut report = target::execute(host, action, p, None, false, false)?;
+    let plan = report["plan"].take();
+    let change = report["changes"].as_array().context("invalid plan")?;
+    if flags.apply && !change.is_empty() {
+        ensure!(
+            report["signing_change"] != true || flags.accept_signing,
+            "review the signing key first, then pass --accept-signing"
+        );
+        ensure!(
+            report["login_change"] != true || flags.authorize,
+            "review SSH changes first, then pass --authorize"
+        );
+        target::execute(
+            host,
+            action,
+            p,
+            plan.as_str(),
+            flags.authorize,
+            flags.alternate_login,
+        )?;
+    }
+    report.as_object_mut().unwrap().remove("plan");
+    report["mode"] = json!(if flags.apply { "applied" } else { "preview" });
+    report["target"] = json!(host.unwrap_or("local"));
+    report["operation"] = json!(action);
+    if let Some(d) = p {
+        report["git"] =
+            json!({"name":d.identity.name,"email":d.identity.email,"branch":d.identity.branch});
+        report["signer"] = json!(d.identity.signing.as_ref().map(|s| &s.fingerprint));
+        report["proxy"] = json!(d.proxy);
+    }
+    Ok(report)
+}
+fn deploy(p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
+    let m = lookup(p, name)?;
+    apply(Some(&m.host), "deploy", Some(&p.target(m)?), flags)
+}
+fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
+    let data = p.target(lookup(p, name)?)?;
+    let mut f = std::fs::File::create_new(path)?;
+    f.write_all(&serde_json::to_vec_pretty(&data)?)?;
+    Ok(json!({"exported":name,"file":path}))
+}
+fn execute(action: Action) -> Result<Value> {
+    use Action::*;
+    match action {
+        Collect { ssh_public } => {
+            let file = profile_file()?;
+            let identity = local::collect(ssh_public.as_deref())?;
+            let machines = if file.exists() {
+                profile()?.machines
+            } else {
+                Default::default()
+            };
+            let data = Profile {
+                schema: 1,
+                identity,
+                machines,
+            };
+            local::save(&file, &data)?;
+            Ok(
+                json!({"profile":file,"ssh":data.identity.ssh_public.is_some(),"signing":data.identity.signing.is_some()}),
+            )
+        }
+        Add {
+            host,
+            name,
+            proxy,
+            login_key,
+        } => {
+            let mut p = profile()?;
+            ensure!(valid_host(&host), "invalid host");
+            let alias = name.unwrap_or_else(|| host.split('@').next_back().unwrap().to_owned());
+            ensure!(
+                slug(&alias)
+                    && !p.machines.contains_key(&alias)
+                    && !p.machines.values().any(|m| m.host == host),
+                "invalid or duplicate machine"
+            );
+            let machine = Machine {
+                host,
+                proxy,
+                authorize: login_key,
+            };
+            p.target(&machine)?;
+            target::probe(&machine.host, proxy)?;
+            p.machines.insert(alias.clone(), machine);
+            local::save(&profile_file()?, &p)?;
+            Ok(json!({"registered":alias}))
+        }
+        Export { name, output } => export(&profile()?, &name, &output),
+        Setup { file, changes } => apply(None, "deploy", Some(&local::read(&file)?), &changes),
+        Deploy { name, changes } => deploy(&profile()?, &name, &changes),
+        Diff { name: Some(name) } => deploy(&profile()?, &name, &Changes::default()),
+        Diff { name: None } => {
+            let p = profile()?;
+            Ok(
+                json!({"git":p.identity.name,"email":p.identity.email,"machines":p.machines.keys().collect::<Vec<_>>(),"fingerprint":p.identity.signing.map(|s|s.fingerprint)}),
+            )
+        }
+        Sync {
+            name,
+            all: _,
+            changes,
+        } => {
+            let p = profile()?;
+            if let Some(n) = name {
+                return deploy(&p, &n, &changes);
+            }
+            let mut rows = vec![];
+            for name in p.machines.keys() {
+                rows.push(match deploy(&p, name, &changes) {
+                    Ok(r) => r,
+                    Err(e) => json!({"target":name,"error":e.to_string()}),
+                })
+            }
+            Ok(
+                json!({"targets":rows,"failed":rows.iter().filter(|r|r.get("error").is_some()).count()}),
+            )
+        }
+        a @ (Clean { .. } | Restore { .. } | Remove { .. }) => {
+            let forget = matches!(a, Remove { .. });
+            let op = if matches!(a, Restore { .. }) {
+                "restore"
+            } else {
+                "clean"
+            };
+            let (name, flags) = match a {
+                Clean { name, changes } | Restore { name, changes } | Remove { name, changes } => {
+                    (name, changes)
+                }
+                _ => unreachable!(),
+            };
+            let mut p = profile()?;
+            let mut report = apply(Some(&lookup(&p, &name)?.host), op, None, &flags)?;
+            if forget && flags.apply {
+                p.machines.remove(&name);
+                local::save(&profile_file()?, &p)?;
+                report["removed"] = json!(name);
+            }
+            Ok(report)
+        }
+        Status => Ok(json!({"machines":profile()?.machines})),
+        Doctor { name } => {
+            let p = profile()?;
+            let m = lookup(&p, &name)?;
+            let mut probe = target::probe(&m.host, m.proxy)?;
+            if m.proxy.is_none() {
+                probe["tcp"] = Value::Null
+            }
+            probe["target"] = json!(m.host);
+            if probe["tools"]
+                .as_object()
+                .context("invalid probe")?
+                .values()
+                .any(|v| v == false)
+                || probe["tcp"] == false
+            {
+                probe["failed"] = json!(1);
+            }
+            Ok(probe)
+        }
+    }
+}
+fn render(value: &Value, plain: bool) -> String {
+    let color = !plain
+        && std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").as_deref() != Ok("dumb");
+    let mut lines = vec![];
+    if let Some(map) = value.as_object() {
+        for (k, v) in map {
+            if v.is_null() {
+                continue;
+            }
+            let key = if color {
+                format!("\x1b[36m{k}\x1b[0m")
+            } else {
+                k.clone()
+            };
+            let s = v
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string());
+            lines.push(format!("{key:<14}  {}", s.replace(char::is_control, " ")));
+        }
+    }
+    lines.join("\n")
+}
+fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    let (status, data, code) = match execute(cli.command) {
+        Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
+        Ok(v) => ("ok", v, 0),
+        Err(e) => ("error", json!({"error":e.to_string()}), 1),
+    };
+    if cli.json {
+        println!(
+            "{}",
+            json!({"schema":1,"status":status,"exitCode":code,"result":data})
+        )
+    } else if code == 1 {
+        eprintln!("{}", render(&data, cli.plain))
+    } else {
+        println!("{}", render(&data, cli.plain))
+    }
+    code.into()
+}

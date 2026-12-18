@@ -1,0 +1,10 @@
+/target/
+*.age
+.env
+.hobo/
+*.pem
+*.key
+*.asc
+*.pub
+*.local.json
+.DS_Store

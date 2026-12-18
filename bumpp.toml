@@ -1,0 +1,8 @@
+git-check = true
+lockfile = true
+commit = true
+tag = true
+sign = true
+push = true
+commit-message = "chore: release v{version}"
+tag-name = "v{version}"
