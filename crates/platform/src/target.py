@@ -218,6 +218,8 @@ def transaction(request, action):
                                 digest(after[p]) if after[p] is not None else None)
                                for p, v in before.items()]).encode())
     result = {"changes": [str(p) for p in changed], "plan": token,
+              "files": {str(p): "remove" if after[p] is None else
+                        ("add" if before[p] is None else "update") for p in changed},
               "previous_logins": previous, "retiring_logins": dropped,
               "login_change": auth in changed, "signing_change": ring in changed}
     if auth in parts:

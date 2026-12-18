@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 pub enum IdentityCmd {
     /// Link gh:owner/private-repo or file:/absolute/path.age. Creation requires --create
     Init {
-        source: String,
+        source: Option<String>,
         #[arg(long)]
         create: bool,
         #[arg(long, requires = "create")]
@@ -164,20 +164,28 @@ fn forget(link: &mut Link) -> Result<()> {
     link.preference.clear();
     Ok(())
 }
-fn choose(link: &mut Link, pass: &str) -> Result<()> {
+fn choose(out: &crate::ui::Output, link: &mut Link, pass: &str) -> Result<()> {
     if !link.preference.is_empty() {
         return Ok(());
     }
-    let answer = question("Remember here? 1 system keychain / 2 this process / 3 always ask [2]")?;
-    link.preference = match answer.as_str() {
-        "1" => match credential(&link.source).and_then(|e| Ok(e.set_password(pass)?)) {
+    let choice = out.select(
+        "How should this controller remember the vault password?",
+        &[
+            "System keychain".into(),
+            "Only for this process".into(),
+            "Always ask".into(),
+        ],
+        1,
+    )?;
+    link.preference = match choice {
+        0 => match credential(&link.source).and_then(|e| Ok(e.set_password(pass)?)) {
             Ok(()) => "system",
             Err(_) => {
                 eprintln!("System storage unavailable; password retained only for this process.");
                 "process"
             }
         },
-        "3" => "ask",
+        2 => "ask",
         _ => "process",
     }
     .into();
@@ -217,13 +225,20 @@ fn checked_write(
     );
     store.put(revision, &bytes)
 }
-pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
+pub fn run(cmd: IdentityCmd, out: &crate::ui::Output) -> Result<Value> {
+    let interactive = out.interactive();
     use IdentityCmd::*;
     let file = link_file()?;
     let mut link: Link = if let Init { source, .. } = &cmd {
         ensure!(!file.try_exists()?, "already linked; use pull or push");
         Link {
-            source: source.clone(),
+            source: match source {
+                Some(s) => s.clone(),
+                None if interactive => crate::choose::input(
+                    "Vault (gh:owner/private-repo or file:/absolute/path.age)",
+                )?,
+                None => bail!("missing vault source"),
+            },
             revision: String::new(),
             baseline: String::new(),
             preference: String::new(),
@@ -247,7 +262,22 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
         Zeroizing::new(String::new())
     };
     let store = Store::new(&link.source, token)?;
-    let remote = store.read()?;
+    let remote = out.run(Some("Reading encrypted snapshot"), || store.read())?;
+    let mut cmd = cmd;
+    if let Init {
+        create,
+        source: None,
+        ..
+    } = &mut cmd
+        && !*create
+        && remote.is_none()
+    {
+        ensure!(
+            out.confirm("No identity found. Initialize this vault?")?,
+            "cancelled"
+        );
+        *create = true;
+    }
     if let Init {
         create: true,
         ssh_backup,
@@ -261,7 +291,7 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
         } else {
             hobo_core::Profile {
                 schema: 1,
-                identity: local::collect(None)?,
+                identity: super::collect(out, None)?,
                 machines: Default::default(),
             }
         };
@@ -282,7 +312,7 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
         link.revision = checked_write(&store, None, &data, &pass)?;
         link.baseline = vault::fingerprint(&data.profile)?;
         local::save(&profile_file()?, &data.profile)?;
-        choose(&mut link, &pass)?;
+        choose(out, &mut link, &pass)?;
     } else {
         let (rev, bytes) =
             remote.context("vault not found; only use init --create for a new repository")?;
@@ -386,7 +416,7 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
             }
             Lock => bail!("unexpected lock"),
         }
-        choose(&mut link, &pass)?;
+        choose(out, &mut link, &pass)?;
     }
     if original != link {
         local::save(&file, &link)?;

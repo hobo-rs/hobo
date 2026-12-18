@@ -28,7 +28,7 @@ pub struct Output {
     #[arg(long, global = true)]
     no_input: bool,
     #[arg(long, global = true)]
-    no_motion: bool,
+    pub(crate) no_motion: bool,
     #[arg(long, global = true)]
     no_progress: bool,
     #[arg(long, global = true, conflicts_with = "verbose")]
@@ -55,7 +55,7 @@ impl Output {
     pub fn interactive(&self) -> bool {
         !self.no_input && !self.json && terminal()
     }
-    fn decorated(&self) -> bool {
+    pub(crate) fn decorated(&self) -> bool {
         !self.plain && terminal() && std::env::var("TERM").as_deref() != Ok("dumb")
     }
     pub fn run<T>(&self, stage: Option<&'static str>, work: impl FnOnce() -> T) -> T {
@@ -85,7 +85,11 @@ impl Output {
                     if rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) || !wide() {
                         break;
                     }
-                    let _ = write!(io::stderr(), "\r{frame}  {label}");
+                    let _ = write!(
+                        io::stderr(),
+                        "\r{frame}  {label}  {:.1}s",
+                        start.elapsed().as_secs_f32()
+                    );
                     drew = true;
                     delay = Duration::from_millis(100);
                 }
@@ -98,18 +102,25 @@ impl Output {
             result
         })
     }
-    pub fn render(&self, data: &Value, status: &str) -> String {
-        let fancy = self.decorated();
-        let color = fancy
+    pub fn accent(&self, s: &str) -> String {
+        paint(s, self.colors(), 36)
+    }
+    fn colors(&self) -> bool {
+        self.decorated()
             && match self.color {
                 Color::Never => false,
                 Color::Always => true,
                 Color::Auto => std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
-            };
+            }
+    }
+    pub fn render(&self, data: &Value, status: &str) -> String {
+        let fancy = self.decorated();
+        let color = self.colors();
         let mut lines = Vec::new();
         if fancy {
             let (icon, tint) = match status {
                 "ok" => ("✓", 32),
+                "review" => ("◇", 36),
                 "partial" => ("!", 33),
                 _ => ("×", 31),
             };
@@ -126,11 +137,46 @@ fn paint(s: &str, color: bool, tint: u8) -> String {
         s.to_owned()
     }
 }
-fn clean(s: &str) -> String {
-    s.replace(
+pub fn clean(s: &str) -> String {
+    let stripped = console::strip_ansi_codes(s);
+    let lower = stripped.to_ascii_lowercase();
+    if [
+        "private key",
+        "authorization:",
+        "github_pat_",
+        "ghp_",
+        "ghs_",
+        "token=",
+        "password=",
+        "bearer ",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
+        || stripped.split_whitespace().any(|s| {
+            s.split_once("://")
+                .is_some_and(|(_, host)| host.split('/').next().is_some_and(|v| v.contains('@')))
+        })
+    {
+        return "[redacted]".to_owned();
+    }
+    stripped.replace(
         |c: char| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'),
         " ",
     )
+}
+pub fn sanitize(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = clean(s),
+        Value::Array(a) => a.iter_mut().for_each(sanitize),
+        Value::Object(map) => {
+            let fields = std::mem::take(map);
+            for (key, mut value) in fields {
+                sanitize(&mut value);
+                map.insert(clean(&key), value);
+            }
+        }
+        _ => {}
+    }
 }
 fn rows(v: &Value, depth: usize, color: bool, lines: &mut Vec<String>) {
     let indent = "  ".repeat(depth);
@@ -138,6 +184,31 @@ fn rows(v: &Value, depth: usize, color: bool, lines: &mut Vec<String>) {
         Value::Object(map) => {
             let width = map.keys().map(|k| k.width()).max().unwrap_or(0);
             for (k, val) in map.iter().filter(|(_, v)| !v.is_null()) {
+                if k == "changes"
+                    && let Some(items) = val.as_array()
+                {
+                    lines.push(format!("{indent}{}", paint("files", color, 36)));
+                    if items.is_empty() {
+                        lines.push(format!("{indent}  No changes"))
+                    }
+                    for name in items {
+                        let name = scalar(name);
+                        let (sign, tint) = match map
+                            .get("files")
+                            .and_then(|m| m.get(&name))
+                            .and_then(Value::as_str)
+                        {
+                            Some("add") => ("+", 32),
+                            Some("remove") => ("-", 31),
+                            _ => ("~", 33),
+                        };
+                        lines.push(format!("{indent}  {} {name}", paint(sign, color, tint)))
+                    }
+                    continue;
+                }
+                if k == "files" && map.contains_key("changes") {
+                    continue;
+                }
                 let key = paint(&clean(k), color, if k == "error" { 31 } else { 36 });
                 if val.is_object() || val.is_array() {
                     lines.push(format!("{indent}{key}"));
@@ -162,4 +233,17 @@ fn rows(v: &Value, depth: usize, color: bool, lines: &mut Vec<String>) {
 }
 fn scalar(v: &Value) -> String {
     v.as_str().map(clean).unwrap_or_else(|| v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scrub_untrusted_fields() {
+        let mut v = serde_json::json!({"\u{1b}[31mtest":"\u{1b}[2Jhello\r\n","token":"Authorization: Bearer fixture","url":"https://demo:fixture@example.org","nested":["ghp_fixture"]});
+        sanitize(&mut v);
+        let result = v.to_string();
+        assert!(!result.contains("fixture") && !result.contains("001b"));
+        assert_eq!(v["test"], "hello  ");
+    }
 }

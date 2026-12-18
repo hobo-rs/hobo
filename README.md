@@ -24,7 +24,7 @@ hobo restore dev
 
 The profile under `~/.hobo` (override with `HOBO_HOME`) contains public identity data and machine aliases. Keep it private. Collection reads global Git identity, the public signing key and an optional SSH public key. Use `collect --ssh-public FILE.pub` to override the default Ed25519 public key. Use `add --login-key` to include that key in deployments. Review the fingerprint before adding `--authorize`. Removal of previously managed login access requires `--alternate-login` after checking another route.
 
-Target writes require `--apply`. Signing key changes require `--accept-signing`. Run the same command without these options first to preview. `clean` removes managed blocks, `restore` also removes an empty authorized_keys file originally created by Hobo. Both preserve unrelated manual edits and stop on conflicts. `remove` cleans before deleting the local registration. `export dev -o bundle.json` creates a public-only bundle for `hobo setup bundle.json` on Linux. Use `--json` for scripts.
+Target writes require `--apply`. Interactive sessions show the plan and ask separately before changing login or signing access. Automation requires `--accept-signing` for signing changes and `--authorize` for login changes. Run the same command without these options first to preview. `clean` removes managed blocks, `restore` also removes an empty authorized_keys file originally created by Hobo. Both preserve unrelated manual edits and stop on conflicts. `remove` cleans before deleting the local registration. `export dev -o bundle.json` creates a public-only bundle for `hobo setup bundle.json` on Linux. Use `--json` for scripts.
 
 The proxy option writes Bash HTTP proxy settings pointing at the selected loopback port. Start a separate supervisor only on machines with a free port. Do not forward credentials to an untrusted host.
 
@@ -57,6 +57,8 @@ hobo service uninstall dev                 # preview, then repeat with --apply
 Agent forwarding is session-only and opt-in. An authorized destination can request operations from your agents while connected. Load only the keys needed. On Windows use Git Bash with its SSH agent and pass `--ssh "C:/Program Files/Git/usr/bin/ssh.exe"` to connect when using Git's GnuPG extra socket.
 
 ## Controller sync
+
+Run `hobo init` without a source for guided setup. Arrow keys choose among local keys and password storage options. Use `--plain` for numbered choices, `--no-motion` for static progress and `--json` for noninteractive output.
 
 Use a dedicated private GitHub repository. Run `hobo init gh:owner/repo --create` once, then `hobo init gh:owner/repo` on another trusted controller. Use `hobo push` and `hobo pull` explicitly. For offline use, replace the repository with `file:/absolute/path/identity.age` (Windows example `file:C:\Private\identity.age`). Select a fresh path in a private directory.
 

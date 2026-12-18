@@ -1,8 +1,9 @@
+mod choose;
 mod identity;
 mod service;
 mod ui;
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hobo_core::{Deployment, Lifecycle, Machine, Profile, slug, valid_host};
 use hobo_platform::{local, proxy, target, tunnels};
 use serde_json::{Value, json};
@@ -145,6 +146,38 @@ enum Action {
 fn lookup<'a>(p: &'a Profile, alias: &str) -> Result<&'a Machine> {
     p.machines.get(alias).context("unknown machine")
 }
+fn collect(out: &ui::Output, selected: Option<PathBuf>) -> Result<hobo_core::Identity> {
+    let mut path = selected;
+    if path.is_none() && out.interactive() {
+        let root = local::home()?.join(".ssh");
+        let mut keys = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|e| e == "pub")
+                    && p.is_file()
+                    && !p.is_symlink()
+                    && !p.to_string_lossy().ends_with("-cert.pub")
+            })
+            .collect::<Vec<_>>();
+        keys.sort();
+        if keys.len() > 1 {
+            let options = keys
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            path = Some(keys[out.select("Select the SSH public key", &options, 0)?].clone());
+        } else if let Some(key) = keys.pop() {
+            eprintln!("Using {}", ui::clean(&key.display().to_string()));
+            path = Some(key);
+        }
+    }
+    out.run(Some("Collecting public settings"), || {
+        local::collect(path.as_deref())
+    })
+}
 fn profile_file() -> Result<PathBuf> {
     Ok(local::dir()?.join("profile.json"))
 }
@@ -154,32 +187,16 @@ fn profile() -> Result<Profile> {
     Ok(p)
 }
 fn apply(
+    out: &ui::Output,
     host: Option<&str>,
     action: &str,
     p: Option<&Deployment>,
     flags: &Changes,
 ) -> Result<Value> {
-    let mut report = target::execute(host, action, p, None, false, flags.alternate_login)?;
+    let mut report = out.run(Some("Checking managed files"), || {
+        target::execute(host, action, p, None, false, flags.alternate_login)
+    })?;
     let plan = report["plan"].take();
-    let change = report["changes"].as_array().context("invalid plan")?;
-    if flags.apply && !change.is_empty() {
-        ensure!(
-            report["signing_change"] != true || flags.accept_signing,
-            "review the signing key first, then pass --accept-signing"
-        );
-        ensure!(
-            report["login_change"] != true || flags.authorize,
-            "review SSH changes first, then pass --authorize"
-        );
-        target::execute(
-            host,
-            action,
-            p,
-            plan.as_str(),
-            flags.authorize,
-            flags.alternate_login,
-        )?;
-    }
     report.as_object_mut().unwrap().remove("plan");
     report["mode"] = json!(if flags.apply { "applied" } else { "preview" });
     report["target"] = json!(host.unwrap_or("local"));
@@ -190,18 +207,56 @@ fn apply(
         report["signer"] = json!(d.identity.signing.as_ref().map(|s| &s.fingerprint));
         report["proxy"] = json!(d.proxy);
     }
+    if flags.apply
+        && !report["changes"]
+            .as_array()
+            .context("invalid plan")?
+            .is_empty()
+    {
+        let mut authorized = flags.authorize;
+        let mut signing = flags.accept_signing;
+        if out.interactive() {
+            report["mode"] = json!("preview");
+            eprintln!("{}", out.render(&report, "review"));
+            if report["login_change"] == true && !authorized {
+                authorized = out.confirm("Change login access for this account?")?;
+            }
+            if report["signing_change"] == true && !signing {
+                signing = out.confirm("Change the signing identity for commits and tags?")?;
+            }
+        }
+        ensure!(
+            report["login_change"] != true || authorized,
+            "review SSH changes first, then pass --authorize"
+        );
+        ensure!(
+            report["signing_change"] != true || signing,
+            "review the signing key first, then pass --accept-signing"
+        );
+        out.run(Some("Applying approved changes"), || {
+            target::execute(
+                host,
+                action,
+                p,
+                plan.as_str(),
+                authorized,
+                flags.alternate_login,
+            )
+        })?;
+        report["mode"] = json!("applied");
+    }
     Ok(report)
 }
-fn deploy(p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
+fn deploy(out: &ui::Output, p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
     let m = lookup(p, name)?;
-    apply(Some(&m.host), "deploy", Some(&p.target(m)?), flags)
+    apply(out, Some(&m.host), "deploy", Some(&p.target(m)?), flags)
 }
-fn sync(p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
+fn sync(out: &ui::Output, p: &Profile, name: &str, flags: &Changes) -> Result<Value> {
     let machine = lookup(p, name)?;
     if !machine.state.active() {
         return Ok(json!({"target":name,"skipped":machine.state}));
     }
-    deploy(p, name, flags)
+    deploy(out, p, name, flags)
 }
 fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
     let data = p.target(lookup(p, name)?)?;
@@ -209,7 +264,9 @@ fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
     f.write_all(&serde_json::to_vec_pretty(&data)?)?;
     Ok(json!({"exported":name,"file":path}))
 }
-fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
+fn execute(action: Action, out: &ui::Output) -> Result<Value> {
+    let interactive = out.interactive();
+    let quiet = out.quiet;
     use Action::*;
     match action {
         Service(s) => service::run(s),
@@ -277,10 +334,10 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
             }
             Ok(json!({"stopped":names}))
         }
-        Identity(cmd) => identity::run(cmd, interactive),
+        Identity(cmd) => identity::run(cmd, out),
         Collect { ssh_public } => {
             let file = profile_file()?;
-            let identity = local::collect(ssh_public.as_deref())?;
+            let identity = collect(out, ssh_public)?;
             let machines = if file.exists() {
                 profile()?.machines
             } else {
@@ -324,17 +381,17 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
             Ok(json!({"registered":alias,"probe":probe}))
         }
         Export { name, output } => export(&profile()?, &name, &output),
-        Setup { file, changes } => apply(None, "deploy", Some(&local::read(&file)?), &changes),
+        Setup { file, changes } => apply(out, None, "deploy", Some(&local::read(&file)?), &changes),
         Deploy { name, changes } => {
             let mut p = profile()?;
-            let result = deploy(&p, &name, &changes)?;
+            let result = deploy(out, &p, &name, &changes)?;
             if changes.apply && lookup(&p, &name)?.state == Lifecycle::Paused {
                 p.machines.get_mut(&name).unwrap().state = Lifecycle::Active;
                 local::save(&profile_file()?, &p)?;
             }
             Ok(result)
         }
-        Diff { name: Some(name) } => deploy(&profile()?, &name, &Changes::default()),
+        Diff { name: Some(name) } => deploy(out, &profile()?, &name, &Changes::default()),
         Diff { name: None } => {
             let p = profile()?;
             Ok(
@@ -348,11 +405,11 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
         } => {
             let p = profile()?;
             if let Some(n) = name {
-                return sync(&p, &n, &changes);
+                return sync(out, &p, &n, &changes);
             }
             let mut rows = vec![];
             for name in p.machines.keys() {
-                rows.push(match sync(&p, name, &changes) {
+                rows.push(match sync(out, &p, name, &changes) {
                     Ok(r) => r,
                     Err(e) => json!({"target":name,"error":e.to_string()}),
                 })
@@ -394,7 +451,7 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 }
             }
             let mut report =
-                apply(Some(&lookup(&p, &name)?.host), op, None, &flags).map_err(|e| {
+                apply(out, Some(&lookup(&p, &name)?.host), op, None, &flags).map_err(|e| {
                     if forget && flags.apply {
                         anyhow::anyhow!("removal pending; retry remove after resolving: {e}")
                     } else {
@@ -445,39 +502,34 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
 }
 
 fn main() -> std::process::ExitCode {
-    let cli = Cli::try_parse().unwrap_or_else(|e| {
+    let mut matches=Cli::command().try_get_matches().unwrap_or_else(|e| {
         if e.exit_code()==2 && std::env::args_os().skip(1).take_while(|s|s!="--").any(|s|s=="--json") {
             println!("{}",json!({"schema":1,"status":"error","exitCode":2,"result":{"error":"invalid arguments","kind":format!("{:?}",e.kind())}}));
             std::process::exit(2)
         }
         e.exit()
     });
+    let command = matches.subcommand_name().unwrap_or("hobo").to_owned();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let out = cli.output;
     let stage = match &cli.command {
-        Action::Deploy { .. } | Action::Sync { .. } | Action::Setup { .. } => {
-            Some("Checking deployment")
-        }
-        Action::Restore { .. } | Action::Clean { .. } | Action::Remove { .. } => {
-            Some("Checking managed files")
-        }
         Action::Doctor { .. } => Some("Checking target"),
         Action::Proxy { check: true } => Some("Checking proxy"),
-        Action::Diff { .. } => Some("Preparing preview"),
-        Action::Collect { .. } => Some("Collecting public settings"),
         _ => None,
     };
-    let (status, data, code) =
-        match out.run(stage, || execute(cli.command, out.interactive(), out.quiet)) {
-            Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
-            Ok(v) => ("ok", v, 0),
-            Err(e) => ("error", json!({"error":e.to_string()}), 1),
-        };
+    let (status, mut data, code) = match out.run(stage, || execute(cli.command, &out)) {
+        Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
+        Ok(v) => ("ok", v, 0),
+        Err(e) if e.to_string() == "cancelled" => ("cancelled", json!({"error":"cancelled"}), 130),
+        Err(e) => ("error", json!({"error":e.to_string()}), 1),
+    };
+    ui::sanitize(&mut data);
     if out.json {
         println!(
             "{}",
-            json!({"schema":1,"status":status,"exitCode":code,"result":data})
+            json!({"schema":1,"command":command,"status":status,"exitCode":code,"result":data})
         )
-    } else if code == 1 {
+    } else if code == 1 || code == 130 {
         eprintln!("{}", out.render(&data, status))
     } else {
         println!("{}", out.render(&data, status))

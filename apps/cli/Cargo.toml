@@ -19,6 +19,8 @@ zeroize.workspace = true
 rpassword = "7"
 unicode-width = "0.2"
 terminal_size = "0.4"
+console = "0.16"
+unicode-segmentation = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
