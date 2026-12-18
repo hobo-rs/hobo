@@ -108,6 +108,9 @@ function Install-Hobo {
     $oldPath = [Environment]::GetEnvironmentVariable('Path','User')
     $addPath = !$NoPath -and ($oldPath -split ';') -notcontains $Dir
     if ($addPath) { Write-Info 'Will append the installation directory to user PATH' }
+    $oldSessionPath = $env:Path
+    $addSessionPath = !$NoPath -and ($oldSessionPath -split ';') -notcontains $Dir
+    if ($addSessionPath) { Write-Info 'Will append the installation directory to this PowerShell session PATH' }
     if ($DryRun) { return }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $work = Join-Path $Dir ('.hobo-' + [guid]::NewGuid().ToString('N'))
@@ -116,6 +119,7 @@ function Install-Hobo {
     $saved = Join-Path $work 'receipt'
     $changed = $false
     $pathChanged = $false
+    $sessionPathChanged = $false
     $keep = $false
     try {
         Get-Asset 'SHA256SUMS'
@@ -169,11 +173,16 @@ function Install-Hobo {
             [Environment]::SetEnvironmentVariable('Path',$newPath,'User')
             $pathChanged = $true
             if ([Environment]::GetEnvironmentVariable('Path','User') -ne $newPath) { throw 'PATH update failed' }
-            Write-Info 'Open a new terminal to use the updated PATH'
+        }
+        # A running shell may still have an older PATH even after a previous install.
+        if ($addSessionPath) {
+            $env:Path = (@($oldSessionPath,$Dir) | Where-Object { $_ }) -join ';'
+            $sessionPathChanged = $true
         }
         Write-Info "Installed Hobo $tag"
     } catch {
         $keep = $true
+        if ($sessionPathChanged) { $env:Path = $oldSessionPath }
         if ($pathChanged) { [Environment]::SetEnvironmentVariable('Path',$oldPath,'User') }
         if ($changed) {
             if ($old) {

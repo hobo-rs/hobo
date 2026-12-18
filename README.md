@@ -33,7 +33,7 @@ The installer puts `hobo` in `~/.local/bin`. If that directory is missing from `
 irm https://github.com/hobo-rs/hobo/releases/latest/download/install.ps1 | iex
 ```
 
-The installer adds `%LOCALAPPDATA%\Hobo\bin` to your user `PATH`. Open a new terminal to pick up the change.
+The command above adds `%LOCALAPPDATA%\Hobo\bin` to both your user `PATH` and the current PowerShell session. You can run `hobo --version` right away. If you use the v0.1.0 installer, open a new terminal first.
 
 ## Set up your first server
 

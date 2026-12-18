@@ -33,7 +33,7 @@ curl -fsSL https://github.com/hobo-rs/hobo/releases/latest/download/install.sh |
 irm https://github.com/hobo-rs/hobo/releases/latest/download/install.ps1 | iex
 ```
 
-安装脚本会将 `%LOCALAPPDATA%\Hobo\bin` 加入用户的 `PATH`。重新打开终端后生效。
+上面的命令会将 `%LOCALAPPDATA%\Hobo\bin` 同时加入用户和当前 PowerShell 会话的 `PATH`，安装后可直接运行 `hobo --version`。如果使用的是 v0.1.0 安装脚本，请先重新打开终端。
 
 ## 配置第一台服务器
 

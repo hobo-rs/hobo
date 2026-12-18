@@ -1,4 +1,4 @@
-//! Run both installers offline, replacing only the download function.
+//! Run both installers offline and isolate Windows user PATH changes.
 use crate::{TAG, package::*};
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, process::Command};
@@ -36,6 +36,38 @@ fn corrupt(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn check_windows_path(shell: &str, file: &Path, dir: &Path, dest: &Path) -> Result<()> {
+    let result = Command::new(shell)
+        .env_remove("PSModulePath")
+        .env("FIXTURE", dir)
+        .env("INSTALLER", file)
+        .env("DEST", dest)
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $env:HOBO_TEST_USER_PATH = 'C:\UserBin'
+            $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+            $start = $env:Path
+            & $env:INSTALLER -Dir $env:DEST -DryRun
+            & $env:INSTALLER -Dir $env:DEST -NoPath
+            if ($env:Path -ne $start -or $env:HOBO_TEST_USER_PATH -ne 'C:\UserBin') { throw 'Unexpected PATH change' }
+            foreach ($scenario in 'first', 'repeat', 'stale session') {
+                if ($scenario -eq 'stale session') { $env:Path = $start }
+                & $env:INSTALLER -Dir $env:DEST
+                if ($env:Path -ne "$start;$env:DEST") { throw "Bad session PATH on $scenario" }
+                if ($env:HOBO_TEST_USER_PATH -ne "C:\UserBin;$env:DEST") { throw "Bad user PATH on $scenario" }
+                hobo --version
+                if ($LASTEXITCODE) { throw 'Cannot run hobo in this session' }
+            }
+        "#])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{shell} PATH test failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
 fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
     let dest = base.join("Hobo home 测试");
     let windows = cfg!(windows);
@@ -70,6 +102,16 @@ fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
     let offset = data.find(start).context("missing download function")?;
     let stop = offset + data[offset..].find(end).context("missing download call")?;
     data.replace_range(offset..stop, replacement);
+    if windows {
+        // Redirect the persistent PATH store to a separate, process-only variable.
+        data = data
+            .replace("('Path',", "('HOBO_TEST_USER_PATH',")
+            .replace(",'User')", ",'Process')");
+        ensure!(
+            !data.contains("'User'"),
+            "unexpected user environment access"
+        );
+    }
     fs::write(&file, data)?;
     let run = |args: &[&str], ok: bool| -> Result<()> {
         let mut runner = Command::new(shell);
@@ -92,6 +134,9 @@ fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
     };
     run(&[dry], true)?;
     ensure!(!dest.exists(), "dry run changed the destination");
+    if windows {
+        check_windows_path(shell, &file, dir, &base.join("PATH 测试"))?;
+    }
     run(&[version, "v00.1.0"], false)?;
     run(&[version, "v99.3.7"], false)?;
     run(&[version, TAG], true)?;
