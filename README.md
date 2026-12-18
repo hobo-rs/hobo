@@ -47,7 +47,7 @@ When rotating a managed login key, deploy the replacement with `--apply --author
 ```sh
 hobo daemon dev --local-port 7897
 # In a second terminal, only for a trusted destination
-hobo connect dev --agent --gpg "$(gpgconf --list-dirs agent-extra-socket)"
+hobo connect dev
 ```
 
 The foreground supervisor accepts multiple aliases and retries SSH independently, even after closing interactive shells. Ctrl+C stops it. Use a dedicated SSH alias without existing forwarding rules, with GatewayPorts disabled on the server. The remote guard checks Linux /proc/net and closes the session if a listener is not loopback-only or belongs to another UID.
@@ -62,7 +62,9 @@ hobo service uninstall dev                 # preview, then repeat with --apply
 
 `service start` runs independently until stopped. Check actual HTTPS connectivity to github.com with `doctor --check-proxy`. Optional login startup uses the default profile, a stable executable location, and a Windows Startup shortcut, Linux user systemd unit, or macOS LaunchAgent. Registration takes effect at the next login. Stop and unregister before moving the executable. `remove --apply` stops supervision and unregisters an unchanged Hobo login entry on this controller, even when the target is offline. A modified entry is preserved and removal stays pending. Startup never enables agent forwarding.
 
-Agent forwarding is session-only and opt-in. An authorized destination can request operations from your agents while connected. Load only the keys needed. Optionally pass `--ttl 3600` to close the SSH session after an hour. On Windows use Git Bash with its SSH agent and pass `--ssh "C:/Program Files/Git/usr/bin/ssh.exe"` to connect when using Git's GnuPG extra socket.
+The session menu defaults to a shell without forwarding. Use `--no-forward`, `--agent`, `--gpg` or `--agent --gpg` to skip the menu. The destination can request authentication or signatures during the session. Use only trusted targets and optionally limit the session with `--ttl 3600`. The GPG option discovers the restricted extra socket with gpgconf or accepts its explicit Unix path.
+
+On Windows, run directly in PowerShell. With forwarding selected, Hobo uses Git for Windows in Program Files or the local Programs directory. For SSH it starts a temporary agent, loads the key matching the profile's public key from `.ssh` or `.ssh/hobo`, checks its fingerprint and stops the agent on session exit. On Unix, load the needed keys into your existing SSH agent. Pass `--ssh PATH` to manage the SSH binary and agent yourself.
 
 `status` reports local supervision and whether Hobo is holding SSH or GPG forwarding sessions. It cannot infer whether a key is unlocked. `status --live` also checks the target, remote TCP listeners and pending changes. Only `doctor dev --check-proxy` tests an HTTPS request. Use `--verbose` for expanded machine and sync results.
 

@@ -47,9 +47,14 @@ enum Action {
     /// Open an interactive SSH session; forwarding is opt-in
     Connect {
         name: String,
+        /// Skip the menu and connect without agent forwarding
+        #[arg(long, conflicts_with_all = ["agent","gpg"])]
+        no_forward: bool,
+        /// Forward SSH authentication for this session
         #[arg(long)]
         agent: bool,
-        #[arg(long)]
+        /// Forward the restricted GPG socket (default: detect with gpgconf)
+        #[arg(long, num_args=0..=1, default_missing_value="auto")]
         gpg: Option<String>,
         #[arg(long)]
         ssh: Option<PathBuf>,
@@ -330,8 +335,9 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
         Service(s) => service::run(s),
         Connect {
             name,
-            agent,
-            gpg,
+            no_forward,
+            mut agent,
+            mut gpg,
             ssh,
             ttl,
         } => {
@@ -342,13 +348,30 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                 machine.state.active(),
                 "target is paused or pending removal"
             );
+            if !no_forward && !agent && gpg.is_none() {
+                let choice = out.select(
+                    &format!("Forward to {} for this session?", machine.host),
+                    &[
+                        "None (shell only)".into(),
+                        "SSH authentication + GPG signing".into(),
+                        "SSH authentication only".into(),
+                        "GPG signing only".into(),
+                    ],
+                    0,
+                )?;
+                agent = matches!(choice, 1 | 2);
+                if matches!(choice, 1 | 3) {
+                    gpg = Some("auto".into());
+                }
+            }
             if agent || gpg.is_some() {
                 eprintln!(
                     "!  {} can request authentication or signing during this session.",
                     machine.host
                 );
             }
-            tunnels::connect(&name, machine, agent, gpg, ssh, ttl)?;
+            let forward = hobo_platform::agents::Forward::prepare(&p.identity, agent, gpg, ssh)?;
+            tunnels::connect(&name, machine, &forward, ttl)?;
             Ok(json!({"closed":name}))
         }
         Proxy { check, kind } => {

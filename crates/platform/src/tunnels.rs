@@ -5,7 +5,6 @@ use hobo_core::{Machine, slug};
 use std::{
     fs::{self, File},
     net::TcpStream,
-    path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -155,24 +154,17 @@ impl Drop for Tunnel {
 pub fn connect(
     alias: &str,
     m: &Machine,
-    agent: bool,
-    gpg: Option<String>,
-    bin: Option<PathBuf>,
+    forward: &crate::agents::Forward,
     ttl: Option<u64>,
 ) -> Result<()> {
-    let mut cmd = target::ssh_with(&m.host, bin.as_deref(), agent)?;
-    let _ssh = grant(alias, "ssh", agent)?;
-    let _gpg = grant(alias, "gpg", gpg.is_some())?;
+    let mut cmd = forward.ssh(&m.host, true)?;
+    let _ssh = grant(alias, "ssh", forward.agent)?;
+    let _gpg = grant(alias, "gpg", forward.extra.is_some())?;
     cmd.arg("-tt");
-    if let Some(path) = gpg {
-        dedicated(&m.host, bin.as_deref())?;
-        ensure!(
-            path.starts_with('/')
-                && path.ends_with("/S.gpg-agent.extra")
-                && !path.contains([':', '\n', '\r']),
-            "supply the GPG extra socket as a Unix path"
-        );
-        let output = target::ssh_with(&m.host, bin.as_deref(), false)?
+    if let Some(path) = &forward.extra {
+        dedicated(&m.host, forward.bin.as_deref())?;
+        let output = forward
+            .ssh(&m.host, false)?
             .args([
                 "-T",
                 "-o",
