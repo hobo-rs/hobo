@@ -46,6 +46,9 @@ jobs:
       - name: Exercise target in temporary homes
         if: runner.os == 'Linux'
         run: python3 tests/target_test.py
+      - name: Validate release rules without publishing
+        if: runner.os == 'Linux'
+        run: python3 tests/release_test.py
       - name: Exercise the candidate installer offline
         shell: bash
         run: |

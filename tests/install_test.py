@@ -48,7 +48,8 @@ def exercise(tmp, release, tag, shell):
     def run(*args, ok=True):
         result = subprocess.run(cmd + list(args), env=env, capture_output=True, timeout=60)
         if (result.returncode == 0) != ok:
-            print(result.stderr.decode(errors="replace"), file=sys.stderr)
+            detail=result.stderr.decode(errors="replace").replace("\n"," ").replace("\r"," ")
+            print(f"::error::{shell} {args} exit {result.returncode} {detail[-550:]}", file=sys.stderr)
             raise RuntimeError(f"{shell} unexpected exit {result.returncode} for {args}")
 
     run(dry)
@@ -81,6 +82,11 @@ def exercise(tmp, release, tag, shell):
 
 
 if __name__ == "__main__":
+    def report(kind, exc, tb):
+        if os.environ.get("GITHUB_ACTIONS"):
+            print("::error::Installer test " + str(exc).splitlines()[0][:350], file=sys.stderr)
+        sys.__excepthook__(kind,exc,tb)
+    sys.excepthook=report
     cli = argparse.ArgumentParser()
     cli.add_argument("binary", type=Path,nargs="?")
     cli.add_argument("--archive",type=Path)
