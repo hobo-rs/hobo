@@ -1,4 +1,5 @@
 mod identity;
+mod service;
 mod ui;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -35,6 +36,8 @@ struct Changes {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Start or stop a user proxy and manage login startup
+    Service(service::Service),
     /// Open an interactive SSH session; forwarding is opt-in
     Connect {
         name: String,
@@ -128,7 +131,12 @@ enum Action {
     /// List registered targets
     Status,
     /// Check SSH, dependencies and loopback TCP reachability
-    Doctor { name: String },
+    Doctor {
+        name: String,
+        /// Test HTTPS to github.com through the remote loopback proxy
+        #[arg(long)]
+        check_proxy: bool,
+    },
 }
 fn lookup<'a>(p: &'a Profile, alias: &str) -> Result<&'a Machine> {
     p.machines.get(alias).context("unknown machine")
@@ -200,6 +208,7 @@ fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
 fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
     use Action::*;
     match action {
+        Service(s) => service::run(s),
         Connect {
             name,
             agent,
@@ -248,7 +257,11 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 .iter()
                 .map(|name| tunnels::Tunnel::new(name, lookup(&p, name)?, local_port))
                 .collect::<Result<Vec<_>>>()?;
-            while running.load(Ordering::Relaxed) {
+            for t in &tasks {
+                service::clear_stop(&t.alias)?;
+            }
+            while running.load(Ordering::Relaxed) && !tasks.is_empty() {
+                tasks.retain(|t| matches!(service::stopping(&t.alias), Ok(false)));
                 for t in &mut tasks {
                     if let Some(event) = t.tick()?
                         && !quiet
@@ -301,10 +314,10 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 state: Lifecycle::Active,
             };
             p.target(&machine)?;
-            target::probe(&machine.host, proxy)?;
+            let probe = target::probe(&machine.host, proxy, false)?;
             p.machines.insert(alias.clone(), machine);
             local::save(&profile_file()?, &p)?;
-            Ok(json!({"registered":alias}))
+            Ok(json!({"registered":alias,"probe":probe}))
         }
         Export { name, output } => export(&profile()?, &name, &output),
         Setup { file, changes } => apply(None, "deploy", Some(&local::read(&file)?), &changes),
@@ -364,6 +377,9 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 "retry remove to finish pending removal"
             );
             if flags.apply {
+                if forget {
+                    service::stop(&name)?;
+                }
                 ensure!(
                     !tunnels::active(&name)?,
                     "stop the proxy daemon before cleanup"
@@ -399,10 +415,11 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
             }
             Ok(json!({"machines":rows}))
         }
-        Doctor { name } => {
+        Doctor { name, check_proxy } => {
             let p = profile()?;
             let m = lookup(&p, &name)?;
-            let mut probe = target::probe(&m.host, m.proxy)?;
+            let mut probe = target::probe(&m.host, m.proxy, check_proxy)?;
+            probe["supervised"] = json!(tunnels::active(&name)?);
             if m.proxy.is_none() {
                 probe["tcp"] = Value::Null
             }
@@ -413,6 +430,8 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
                 .values()
                 .any(|v| v == false)
                 || probe["tcp"] == false
+                || probe["loopback_owned"] == false
+                || probe["https"] == false
             {
                 probe["failed"] = json!(1);
             }

@@ -40,7 +40,17 @@ hobo daemon dev --local-port 7897
 hobo connect dev --agent --gpg "$(gpgconf --list-dirs agent-extra-socket)"
 ```
 
-The foreground supervisor accepts multiple aliases and retries SSH independently, even after closing interactive shells. Keep the supervisor running under your OS process manager. Ctrl+C stops it. A supervised process is not evidence of proxy health. Check the remote port with `doctor` and test a real HTTPS request separately. Use a dedicated SSH host without existing forwarding rules, with GatewayPorts disabled on the server.
+The foreground supervisor accepts multiple aliases and retries SSH independently, even after closing interactive shells. Ctrl+C stops it. Use a dedicated SSH alias without existing forwarding rules, with GatewayPorts disabled on the server. The remote guard checks Linux /proc/net and closes the session if a listener is not loopback-only or belongs to another UID.
+
+```sh
+hobo service start dev --local-port 7897
+hobo doctor dev --check-proxy
+hobo service stop dev
+hobo service install dev --local-port 7897  # preview, then repeat with --apply
+hobo service uninstall dev                 # preview, then repeat with --apply
+```
+
+`service start` runs independently until stopped. Check actual HTTPS connectivity to github.com with `doctor --check-proxy`. Optional login startup uses the default profile, a stable executable location, and a Windows Startup shortcut, Linux user systemd unit, or macOS LaunchAgent. Registration takes effect at the next login. Stop and unregister before moving the executable or removing the target. Startup never enables agent forwarding.
 
 Agent forwarding is session-only and opt-in. An authorized destination can request operations from your agents while connected. Load only the keys needed. On Windows use Git Bash with its SSH agent and pass `--ssh "C:/Program Files/Git/usr/bin/ssh.exe"` to connect when using Git's GnuPG extra socket.
 

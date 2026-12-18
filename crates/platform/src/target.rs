@@ -17,6 +17,8 @@ pub fn ssh_with(host: &str, bin: Option<&std::path::Path>, agent: bool) -> Resul
         "-o",
         "PermitLocalCommand=no",
         "-o",
+        "ForwardX11=no",
+        "-o",
         if agent {
             "ForwardAgent=yes"
         } else {
@@ -50,17 +52,26 @@ pub fn remote(host: &str, command: &str) -> Result<Command> {
     ]);
     Ok(c)
 }
-pub fn probe(host: &str, port: Option<u16>) -> Result<Value> {
-    let script = format!(
-        "command -v python3 git gpg ssh-keygen >/dev/null || exit 1; python3 -I -c 'import json,shutil,socket; print(json.dumps(dict(tools={{k:bool(shutil.which(k)) for k in [\"python3\",\"git\",\"gpg\",\"ssh-keygen\"]}},tcp=socket.socket().connect_ex((\"127.0.0.1\",{}))==0)))'",
-        port.unwrap_or(0)
-    );
+
+pub fn probe_command(mode: &str, port: u16) -> String {
+    let src = STANDARD.encode(include_bytes!("probe.py"));
+    format!("python3 -I -c 'import base64;exec(base64.b64decode(\"{src}\"))' {mode} {port}")
+}
+pub fn probe(host: &str, port: Option<u16>, https: bool) -> Result<Value> {
+    ensure!(!https || port.is_some(), "no proxy port configured");
+    let script = probe_command(if https { "https" } else { "probe" }, port.unwrap_or(0));
     let out = remote(host, &script)?.output()?;
     ensure!(
         out.status.success(),
-        "SSH probe failed; check trusted host key, login, Python 3 and ssh-keygen"
+        "SSH probe failed; check host key, login, Linux and Python 3"
     );
-    Ok(serde_json::from_slice(&out.stdout)?)
+    let mut data: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(
+        data["system"] == "Linux" && data["tools"]["python3"] == true,
+        "target requires Linux and Python 3.9+"
+    );
+    data["target"] = json!(host);
+    Ok(data)
 }
 pub fn execute(
     host: Option<&str>,

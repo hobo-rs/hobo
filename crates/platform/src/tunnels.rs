@@ -36,6 +36,21 @@ fn backoff(current: u64, healthy: bool) -> u64 {
         (current * 2).clamp(2, 15)
     }
 }
+fn dedicated(host: &str, bin: Option<&std::path::Path>) -> Result<()> {
+    let out = target::ssh_with(host, bin, false)?
+        .args(["-G", host])
+        .output()?;
+    ensure!(out.status.success(), "unable to inspect SSH configuration");
+    let effective = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        !effective.lines().any(|line| matches!(
+            line.split_whitespace().next(),
+            Some("remoteforward" | "localforward" | "dynamicforward" | "remotecommand")
+        ) || line == "clearallforwardings yes"),
+        "use a dedicated SSH alias without existing forwards, RemoteCommand or ClearAllForwardings"
+    );
+    Ok(())
+}
 pub struct Tunnel {
     _lock: File,
     command: Command,
@@ -54,12 +69,13 @@ impl Tunnel {
         ensure!(local > 0, "invalid local port");
         let remote = m.proxy.context("register a proxy port first")?;
         ensure!(remote > 0, "invalid remote port");
+        dedicated(&m.host, None)?;
         let lock = lockfile(alias)?;
         lock.try_lock()
             .context("already supervised; check hobo status")?;
         let mut command = target::ssh(&m.host)?;
         command.args([
-            "-nNT",
+            "-T",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -67,8 +83,9 @@ impl Tunnel {
             "-R",
             &format!("127.0.0.1:{remote}:127.0.0.1:{local}"),
             &m.host,
+            &target::probe_command("guard", remote),
         ]);
-        command.stdin(Stdio::null()).stdout(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
         Ok(Self {
             alias: alias.into(),
             host: m.host.clone(),
@@ -124,6 +141,7 @@ pub fn connect(m: &Machine, agent: bool, gpg: Option<String>, bin: Option<PathBu
     let mut cmd = target::ssh_with(&m.host, bin.as_deref(), agent)?;
     cmd.arg("-tt");
     if let Some(path) = gpg {
+        dedicated(&m.host, bin.as_deref())?;
         ensure!(
             path.starts_with('/')
                 && path.ends_with("/S.gpg-agent.extra")
@@ -161,7 +179,7 @@ pub fn connect(m: &Machine, agent: bool, gpg: Option<String>, bin: Option<PathBu
             &format!("bash -c '{script}' hobo {dir}"),
         ]);
     } else {
-        cmd.arg(&m.host);
+        cmd.args(["-o", "ClearAllForwardings=yes", &m.host]);
     }
     ensure!(cmd.status()?.success(), "SSH session failed");
     Ok(())
