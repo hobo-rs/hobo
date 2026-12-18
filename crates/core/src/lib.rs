@@ -28,10 +28,43 @@ pub struct Machine {
     pub host: String,
     #[serde(default)]
     pub proxy: Option<u16>,
+    #[serde(default, skip_serializing_if = "ProxyKind::is_http")]
+    pub proxy_kind: ProxyKind,
     #[serde(default)]
     pub authorize: bool,
     #[serde(default, skip_serializing_if = "Lifecycle::active")]
     pub state: Lifecycle,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyKind {
+    #[default]
+    Http,
+    Https,
+    Socks5,
+}
+impl ProxyKind {
+    pub fn is_http(&self) -> bool {
+        matches!(self, Self::Http)
+    }
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Socks5 => "socks5h",
+        }
+    }
+}
+impl std::str::FromStr for ProxyKind {
+    type Err = String;
+    fn from_str(v: &str) -> std::result::Result<Self, Self::Err> {
+        match v {
+            "http" => Ok(Self::Http),
+            "https" => Ok(Self::Https),
+            "socks5" | "socks5h" => Ok(Self::Socks5),
+            _ => Err("expected http, https or socks5".into()),
+        }
+    }
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +94,8 @@ pub struct Deployment {
     pub schema: u8,
     pub identity: Identity,
     pub proxy: Option<u16>,
+    #[serde(default, skip_serializing_if = "ProxyKind::is_http")]
+    pub proxy_kind: ProxyKind,
 }
 pub fn slug(s: &str) -> bool {
     !s.is_empty()
@@ -163,6 +198,7 @@ impl Profile {
             schema: 1,
             identity,
             proxy: m.proxy,
+            proxy_kind: m.proxy_kind,
         };
         result.validate()?;
         Ok(result)

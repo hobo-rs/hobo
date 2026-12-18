@@ -97,8 +97,13 @@ def desired(profile):
     if profile.get("proxy"):
         port = int(profile["proxy"])
         check(0 < port < 65536, "invalid port")
-        parts[rc] = (f"export HTTP_PROXY=http://127.0.0.1:{port} HTTPS_PROXY=http://127.0.0.1:{port}\n"
+        kind = profile.get("proxy_kind", "http")
+        check(kind in ("http","https","socks5"), "invalid proxy protocol")
+        scheme = "socks5h" if kind == "socks5" else kind
+        endpoint = f"{scheme}://127.0.0.1:{port}"
+        parts[rc] = (f"export HTTP_PROXY={endpoint} HTTPS_PROXY={endpoint}\n"
                      'export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY"\n'
+                     'export ALL_PROXY="$HTTP_PROXY" all_proxy="$HTTP_PROXY"\n'
                      'export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"\n'
                      'export no_proxy="$NO_PROXY"\n').encode()
     return parts

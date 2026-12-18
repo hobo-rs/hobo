@@ -4,6 +4,7 @@ mod service;
 mod ui;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use hobo_core::ProxyKind;
 use hobo_core::{Deployment, Lifecycle, Machine, Profile, slug, valid_host};
 use hobo_platform::{local, proxy, target, tunnels};
 use serde_json::{Value, json};
@@ -53,8 +54,11 @@ enum Action {
         #[arg(long)]
         ssh: Option<PathBuf>,
     },
-    /// List local HTTP proxy ports without saving them
+    /// List local proxy ports without saving them
     Proxy {
+        /// Filter by http, https or socks5
+        #[arg(long)]
+        kind: Option<ProxyKind>,
         /// Verify a single candidate via HTTPS to github.com
         #[arg(long)]
         check: bool,
@@ -65,7 +69,7 @@ enum Action {
         names: Vec<String>,
         #[arg(long, required_unless_present = "auto")]
         local_port: Option<u16>,
-        /// Discover and check a local HTTP proxy via HTTPS to github.com
+        /// Discover and check the configured proxy via HTTPS to github.com
         #[arg(long, conflicts_with = "local_port")]
         auto: bool,
     },
@@ -83,6 +87,9 @@ enum Action {
         name: Option<String>,
         #[arg(long)]
         proxy: Option<u16>,
+        /// Protocol spoken by this proxy (http, https or socks5)
+        #[arg(long, requires = "proxy")]
+        proxy_kind: Option<ProxyKind>,
         #[arg(long)]
         login_key: bool,
     },
@@ -206,6 +213,9 @@ fn apply(
             json!({"name":d.identity.name,"email":d.identity.email,"branch":d.identity.branch});
         report["signer"] = json!(d.identity.signing.as_ref().map(|s| &s.fingerprint));
         report["proxy"] = json!(d.proxy);
+        if d.proxy.is_some() {
+            report["proxy_kind"] = json!(d.proxy_kind);
+        }
     }
     if flags.apply
         && !report["changes"]
@@ -264,6 +274,31 @@ fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
     f.write_all(&serde_json::to_vec_pretty(&data)?)?;
     Ok(json!({"exported":name,"file":path}))
 }
+fn discover(out: &ui::Output, choices: &[(ProxyKind, u16)]) -> Result<(ProxyKind, u16)> {
+    ensure!(
+        !choices.is_empty(),
+        "no compatible loopback proxy found; specify --local-port"
+    );
+    let index = if choices.len() > 1 {
+        ensure!(
+            out.interactive(),
+            "multiple proxies found; specify --local-port"
+        );
+        let labels = choices
+            .iter()
+            .map(|(kind, port)| format!("{}://127.0.0.1:{port}", kind.scheme()))
+            .collect::<Vec<_>>();
+        out.select("Select a proxy", &labels, 0)?
+    } else {
+        0
+    };
+    let (kind, port) = choices[index];
+    ensure!(
+        out.run(Some("Checking proxy"), || proxy::usable(kind, port)),
+        "HTTPS request through proxy failed"
+    );
+    Ok((kind, port))
+}
 fn execute(action: Action, out: &ui::Output) -> Result<Value> {
     let interactive = out.interactive();
     let quiet = out.quiet;
@@ -292,20 +327,23 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             tunnels::connect(machine, agent, gpg, ssh)?;
             Ok(json!({"closed":name}))
         }
-        Proxy { check } => {
+        Proxy { check, kind } => {
+            let ports = proxy::candidates()
+                .into_iter()
+                .filter(|(k, _)| kind.is_none_or(|v| v == *k))
+                .collect::<Vec<_>>();
             if check {
-                Ok(json!({"verified_http_port":proxy::discover()?}))
+                let (kind, port) = discover(out, &ports)?;
+                Ok(json!({"kind":kind,"verified_port":port}))
             } else {
-                Ok(json!({"local_http_candidates":proxy::candidates()}))
+                Ok(
+                    json!({"local_proxies":ports.iter().map(|(k,p)|json!({"kind":k,"port":p})).collect::<Vec<_>>()}),
+                )
             }
         }
         Daemon {
             names, local_port, ..
         } => {
-            let local_port = match local_port {
-                Some(p) => p,
-                None => proxy::discover()?,
-            };
             use std::sync::{
                 Arc,
                 atomic::{AtomicBool, Ordering},
@@ -314,10 +352,25 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             let signal = running.clone();
             ctrlc::set_handler(move || signal.store(false, Ordering::Relaxed))?;
             let p = profile()?;
-            let mut tasks = names
-                .iter()
-                .map(|name| tunnels::Tunnel::new(name, lookup(&p, name)?, local_port))
-                .collect::<Result<Vec<_>>>()?;
+            let mut tasks = Vec::new();
+            let mut selected = std::collections::BTreeMap::new();
+            for name in &names {
+                let m = lookup(&p, name)?;
+                let port = match local_port {
+                    Some(value) => value,
+                    None if selected.contains_key(&m.proxy_kind) => selected[&m.proxy_kind],
+                    None => {
+                        let ports = proxy::candidates()
+                            .into_iter()
+                            .filter(|(k, _)| *k == m.proxy_kind)
+                            .collect::<Vec<_>>();
+                        let (_, value) = discover(out, &ports)?;
+                        selected.insert(m.proxy_kind, value);
+                        value
+                    }
+                };
+                tasks.push(tunnels::Tunnel::new(name, m, port)?)
+            }
             for t in &tasks {
                 service::clear_stop(&t.alias)?;
             }
@@ -350,13 +403,14 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             };
             local::save(&file, &data)?;
             Ok(
-                json!({"profile":file,"ssh":data.identity.ssh_public.is_some(),"signing":data.identity.signing.is_some(),"local_http_candidates":proxy::candidates()}),
+                json!({"profile":file,"ssh":data.identity.ssh_public.is_some(),"signing":data.identity.signing.is_some(),"local_proxies":proxy::candidates().into_iter().map(|(kind,port)|json!({"kind":kind,"port":port})).collect::<Vec<_>>()}),
             )
         }
         Add {
             host,
             name,
             proxy,
+            proxy_kind,
             login_key,
         } => {
             let mut p = profile()?;
@@ -371,11 +425,12 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             let machine = Machine {
                 host,
                 proxy,
+                proxy_kind: proxy_kind.unwrap_or_default(),
                 authorize: login_key,
                 state: Lifecycle::Active,
             };
             p.target(&machine)?;
-            let probe = target::probe(&machine.host, proxy, false)?;
+            let probe = target::probe(&machine.host, proxy, None)?;
             p.machines.insert(alias.clone(), machine);
             local::save(&profile_file()?, &p)?;
             Ok(json!({"registered":alias,"probe":probe}))
@@ -479,7 +534,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
         Doctor { name, check_proxy } => {
             let p = profile()?;
             let m = lookup(&p, &name)?;
-            let mut probe = target::probe(&m.host, m.proxy, check_proxy)?;
+            let mut probe = target::probe(&m.host, m.proxy, check_proxy.then_some(m.proxy_kind))?;
             probe["supervised"] = json!(tunnels::active(&name)?);
             if m.proxy.is_none() {
                 probe["tcp"] = Value::Null
@@ -514,7 +569,6 @@ fn main() -> std::process::ExitCode {
     let out = cli.output;
     let stage = match &cli.command {
         Action::Doctor { .. } => Some("Checking target"),
-        Action::Proxy { check: true } => Some("Checking proxy"),
         _ => None,
     };
     let (status, mut data, code) = match out.run(stage, || execute(cli.command, &out)) {

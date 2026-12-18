@@ -51,6 +51,15 @@ class AccountTest(unittest.TestCase):
         self.request(plan=plan, expected=1)
         self.assertFalse((self.home / ".gitconfig").exists())
 
+    def test_proxy_protocol(self):
+        for kind, scheme in (("socks5", "socks5h"), ("https", "https"), ("http", "http")):
+            self.target["proxy_kind"] = kind
+            self.apply()
+            self.assertIn(f"{scheme}://127.0.0.1:17897", (self.home / ".bashrc").read_text())
+        self.target["proxy_kind"] = "invalid"
+        self.request(expected=1)
+        self.assertIn("http://127.0.0.1:17897", (self.home / ".bashrc").read_text())
+
     def test_fail_closed(self):
         self.apply()
         rc = self.home / ".bashrc"

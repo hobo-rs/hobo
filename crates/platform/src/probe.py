@@ -5,6 +5,7 @@ import os
 import platform
 import shutil
 import socket
+import subprocess
 import sys
 
 
@@ -47,9 +48,17 @@ def diagnostic(port, verify):
                 data["tcp"] = True
         except OSError:
             pass
-        if verify:
+        if verify in ("http", "https", "socks5h"):
             data["https"] = False
-            if data["tcp"] and is_local(items):
+            if data["tcp"] and is_local(items) and verify != "http":
+                data["tools"]["curl"] = bool(shutil.which("curl"))
+                if data["tools"]["curl"]:
+                    response = subprocess.run(["curl", "-q", "--noproxy", "", "--proxy",
+                                               f"{verify}://127.0.0.1:{port}", "-fsSI",
+                                               "--max-time", "8", "https://github.com/"],
+                                              capture_output=True, timeout=10)
+                    data["https"] = response.returncode == 0
+            elif data["tcp"] and is_local(items):
                 import http.client
                 # Explicit tunnel; never fall back to a direct connection.
                 c = http.client.HTTPSConnection("127.0.0.1", port, timeout=6)
@@ -73,4 +82,4 @@ if __name__ == "__main__":
             sys.exit("Hobo requires a loopback-only SSH listener owned by this account")
         sys.stdin.buffer.read(1)
     else:
-        print(json.dumps(diagnostic(port, mode == "https")))
+        print(json.dumps(diagnostic(port, mode)))

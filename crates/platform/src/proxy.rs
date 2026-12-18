@@ -1,20 +1,23 @@
-//! Discover only HTTP proxies compatible with the remote shell environment.
+//! Discover loopback proxies compatible with the remote shell environment.
 //! Addresses, authentication and probe results never enter a shared profile.
-use anyhow::{Result, ensure};
+use hobo_core::ProxyKind;
 use reqwest::{Proxy, blocking::Client, redirect::Policy};
 use std::{collections::BTreeSet, time::Duration};
 
-fn port(raw: &str) -> Option<u16> {
+fn endpoint(raw: &str) -> Option<(ProxyKind, u16)> {
     let raw = raw.trim();
-    let address = raw
-        .strip_prefix("http://")
-        .unwrap_or(raw)
-        .trim_end_matches('/');
+    let (scheme, address) = raw.split_once("://").unwrap_or(("http", raw));
+    let kind = scheme.parse().ok()?;
+    let address = address.trim_end_matches('/');
     let (host, number) = address.split_once(':')?;
     if !matches!(host, "127.0.0.1" | "localhost") || !number.bytes().all(|v| v.is_ascii_digit()) {
         return None;
     }
-    number.parse::<u16>().ok().filter(|&v| v != 0)
+    number
+        .parse::<u16>()
+        .ok()
+        .filter(|&v| v != 0)
+        .map(|port| (kind, port))
 }
 
 #[cfg(windows)]
@@ -54,7 +57,7 @@ fn system() -> Option<String> {
     }
 }
 
-pub fn candidates() -> BTreeSet<u16> {
+pub fn candidates() -> BTreeSet<(ProxyKind, u16)> {
     let env = [
         "HTTPS_PROXY",
         "https_proxy",
@@ -67,11 +70,11 @@ pub fn candidates() -> BTreeSet<u16> {
     .filter_map(|name| std::env::var(name).ok());
     #[cfg(windows)]
     let env = env.chain(system());
-    env.filter_map(|s| port(&s)).collect()
+    env.filter_map(|s| endpoint(&s)).collect()
 }
 
-fn usable(port: u16) -> bool {
-    let endpoint = format!("http://127.0.0.1:{port}");
+pub fn usable(kind: ProxyKind, port: u16) -> bool {
+    let endpoint = format!("{}://127.0.0.1:{port}", kind.scheme());
     let Ok(proxy) = Proxy::all(&endpoint) else {
         return false;
     };
@@ -90,30 +93,26 @@ fn usable(port: u16) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
-pub fn discover() -> Result<u16> {
-    let ports = candidates();
-    ensure!(
-        ports.len() == 1,
-        "expected one local HTTP proxy candidate; select a trusted port with --local-port"
-    );
-    let value = *ports.first().unwrap();
-    ensure!(
-        usable(value),
-        "HTTPS check through local proxy failed; check GitHub connectivity or specify --local-port"
-    );
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn only_loopback_http_without_credentials() {
-        assert_eq!(port("http://localhost:7897/"), Some(7897));
-        assert_eq!(port("127.0.0.1:8080"), Some(8080));
+    fn only_loopback_without_credentials() {
+        assert_eq!(
+            endpoint("http://localhost:7897/"),
+            Some((ProxyKind::Http, 7897))
+        );
+        assert_eq!(endpoint("127.0.0.1:8080"), Some((ProxyKind::Http, 8080)));
+        assert_eq!(
+            endpoint("socks5://127.0.0.1:1080"),
+            Some((ProxyKind::Socks5, 1080))
+        );
+        assert_eq!(
+            endpoint("https://localhost:123"),
+            Some((ProxyKind::Https, 123))
+        );
         for raw in [
-            "socks5://127.0.0.1:1080",
-            "https://localhost:123",
+            "ssh://localhost:22",
             "http://name:secret@localhost:123",
             "localhost:22@evil",
             "127.0.0.1:0",
@@ -121,7 +120,7 @@ mod tests {
             "localhost:70000",
             "localhost:8080/path",
         ] {
-            assert_eq!(port(raw), None)
+            assert_eq!(endpoint(raw), None)
         }
     }
 }

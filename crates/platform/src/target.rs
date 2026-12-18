@@ -57,9 +57,16 @@ pub fn probe_command(mode: &str, port: u16) -> String {
     let src = STANDARD.encode(include_bytes!("probe.py"));
     format!("python3 -I -c 'import base64;exec(base64.b64decode(\"{src}\"))' {mode} {port}")
 }
-pub fn probe(host: &str, port: Option<u16>, https: bool) -> Result<Value> {
-    ensure!(!https || port.is_some(), "no proxy port configured");
-    let script = probe_command(if https { "https" } else { "probe" }, port.unwrap_or(0));
+pub fn probe(
+    host: &str,
+    port: Option<u16>,
+    protocol: Option<hobo_core::ProxyKind>,
+) -> Result<Value> {
+    ensure!(
+        protocol.is_none() || port.is_some(),
+        "no proxy port configured"
+    );
+    let script = probe_command(protocol.map_or("probe", |v| v.scheme()), port.unwrap_or(0));
     let out = remote(host, &script)?.output()?;
     ensure!(
         out.status.success(),

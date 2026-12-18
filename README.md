@@ -34,7 +34,7 @@ Cleanup pauses synchronization until an explicit `deploy --apply`. A failed `rem
 
 When rotating a managed login key, deploy the replacement with `--apply --authorize`. Both keys remain usable. Verify a separate connection using the new key, preview retirement with `deploy dev --alternate-login`, then repeat with `--apply --authorize`. Previously installed or restricted keys outside the managed block remain untouched.
 
-`hobo proxy` and `collect` list unauthenticated loopback HTTP proxy candidates from environment variables and Windows Internet Settings. Ports stay local. `hobo proxy --check` verifies a single candidate with an HTTPS HEAD request to github.com. `hobo daemon dev --auto` runs the same check before forwarding. Use an explicit port for multiple candidates or restricted networks. The target expects HTTP CONNECT support, including mixed-mode ports.
+`hobo proxy` and `collect` list unauthenticated loopback proxies from environment variables and Windows Internet Settings. Local ports stay on the controller. `hobo proxy --check` and `hobo daemon dev --auto` verify the selected candidate with an HTTPS HEAD request to github.com. Multiple candidates require selection or an explicit port. HTTP CONNECT is the default. Use `add dev --proxy 17897 --proxy-kind socks5` for SOCKS5 with proxy-side DNS or `--proxy-kind https` for a TLS proxy with a locally trusted certificate for 127.0.0.1. Remote HTTPS and SOCKS5 checks require curl. Applications must support the selected scheme.
 
 ```sh
 hobo daemon dev --local-port 7897
