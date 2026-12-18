@@ -40,7 +40,8 @@ hobo_install() (
         BEGIN{
             p=parse(a,l); q=parse(b,r)
             for(i=1;i<=p && i<=q;i++){d=cmp(l[i],r[i]); if(d){print d;exit}}
-            print p==q ? 0 : (p==3 || (p>q && q>3) ? 1 : -1)
+            result = (p==q ? 0 : (p==3 || (p>q && q>3) ? 1 : -1))
+            print result
         }'
     }
     case "$version$tag" in *[!a-zA-Z0-9.-]*) die 'Use a versioned Hobo release installer';; esac
