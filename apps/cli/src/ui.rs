@@ -114,111 +114,56 @@ impl Output {
                 Color::Auto => std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty()),
             }
     }
+    fn screen(&self) -> view::Screen {
+        view::Screen::new(
+            self.decorated(),
+            self.colors(),
+            terminal_size().map_or(80, |(w, _)| w.0 as usize),
+        )
+    }
+
+    pub fn describe(
+        &self,
+        profile: &hobo_core::Profile,
+        ssh_backup: bool,
+        gpg_backup: bool,
+    ) -> anyhow::Result<()> {
+        let ssh = hobo_platform::controller::fingerprint(&profile.identity)?;
+        eprintln!(
+            "{}",
+            self.screen()
+                .snapshot(profile, ssh.as_deref(), ssh_backup, gpg_backup)
+        );
+        Ok(())
+    }
+
     pub fn render(&self, command: &str, alias: Option<&str>, data: &Value, status: &str) -> String {
-        if !self.verbose
-            && let Some(text) = view::Screen::new(
-                self.decorated(),
-                self.colors(),
-                terminal_size().map_or(80, |(w, _)| w.0 as usize),
-            )
-            .summary(command, alias, data, status)
+        if (!self.verbose || status == "review")
+            && let Some(text) = self.screen().summary(command, alias, data, status)
         {
             return text;
         }
-        let fancy = self.decorated();
-        let color = self.colors();
         let mut lines = Vec::new();
-        if fancy {
-            let (icon, tint) = match status {
-                "ok" => ("✓", 32),
-                "review" => ("◇", 36),
-                "partial" => ("!", 33),
-                _ => ("×", 31),
+        let color = self.colors();
+        if self.decorated() {
+            let tint = match status {
+                "ok" => 32,
+                "review" => 36,
+                "partial" | "cancelled" => 33,
+                _ => 31,
             };
-            lines.push(paint(&format!("{icon}  hobo  {status}"), color, tint));
-        }
-        if !self.verbose
-            && let Some(targets) = data.get("targets").and_then(Value::as_array)
-        {
-            let mut changed = 0;
-            let mut skipped = 0;
-            let mut failed = 0;
-            for row in targets {
-                let name = scalar(&row["target"]);
-                let (tint, summary) = if let Some(e) = row.get("error") {
-                    failed += 1;
-                    (31, format!("failed  {}\n    hobo doctor {name}", scalar(e)))
-                } else if let Some(reason) = row.get("skipped") {
-                    skipped += 1;
-                    (33, format!("skipped  {}", scalar(reason)))
-                } else {
-                    let n = row["changes"].as_array().map_or(0, Vec::len);
-                    if n == 0 {
-                        (2, "current".to_owned())
-                    } else {
-                        changed += 1;
-                        (36, format!("{}  {n} files", scalar(&row["mode"])))
-                    }
-                };
-                lines.push(format!("  {name}  {}", paint(&summary, color, tint)));
-                for item in ["login_fingerprint", "retiring_logins", "signer"] {
-                    if row
-                        .get(item)
-                        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-                    {
-                        lines.push(format!("    {item}  {}", scalar(&row[item])));
-                    }
-                }
-            }
-            let current = targets.len() - changed - skipped - failed;
+            let status = if data["mode"] == "preview" && status == "ok" {
+                "preview"
+            } else {
+                status
+            };
             lines.push(format!(
-                "{changed} with changes   {current} current   {skipped} skipped   {failed} failed"
+                "{}  {}",
+                paint(command, color, 1),
+                paint(status, color, tint)
             ));
-        } else if !self.verbose
-            && fancy
-            && let Some(machines) = data.get("machines").and_then(Value::as_array)
-            && !machines.is_empty()
-            && machines.iter().all(|m| m.get("state").is_some())
-        {
-            lines.push(paint(
-                "  Target  ·  SSH  ·  Proxy  ·  Session  ·  Configuration",
-                color,
-                36,
-            ));
-            for m in machines {
-                let name = scalar(&m["alias"]);
-                let ssh = m["ssh"].as_str().unwrap_or("unchecked");
-                let proxy = if m["proxy"].is_null() {
-                    "off"
-                } else if m["loopback_owned"] == true && m["tcp"] == true {
-                    "TCP open"
-                } else if m["tcp"] == false {
-                    "closed"
-                } else if m["supervised"] == true {
-                    "supervised"
-                } else {
-                    "unchecked"
-                };
-                let auth = match (m["ssh_forward"] == true, m["gpg_forward"] == true) {
-                    (true, true) => "SSH + GPG",
-                    (true, false) => "SSH",
-                    (false, true) => "GPG",
-                    _ => "none",
-                };
-                let config = m["configuration"]
-                    .as_str()
-                    .or(m["state"].as_str())
-                    .unwrap_or("unknown");
-                lines.push(format!(
-                    "  {name}  ·  {ssh}  ·  {proxy}  ·  {auth}  ·  {config}"
-                ));
-                if let Some(error) = m.get("error") {
-                    lines.push(format!("    {}", scalar(error)))
-                }
-            }
-        } else {
-            rows(data, 0, color, &mut lines);
         }
+        rows(data, 0, color, &mut lines);
         lines.join("\n")
     }
 }

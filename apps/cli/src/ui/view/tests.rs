@@ -84,3 +84,47 @@ fn alias_in_commands_and_no_second_apply_during_review() {
         .unwrap();
     assert!(!review.contains("--apply") && review.contains("\x1b[36m"));
 }
+
+#[test]
+fn status_adapts_without_inventing_connectivity() {
+    let mut machines = json!({"machines":[{"alias":"fedora","state":"active","proxy":17897,"ssh_forward":false,"gpg_forward":false}]});
+    let local = show("status", &machines);
+    assert!(
+        local.contains("17897")
+            && local.ends_with("hobo status --live")
+            && !local.contains("Online")
+    );
+    let m = &mut machines["machines"][0];
+    m["ssh"] = json!("online");
+    m["tcp"] = json!(true);
+    m["loopback_owned"] = json!(true);
+    m["configuration"] = json!("changes");
+    for size in [40, 64, 80, 120] {
+        let text = Screen::new(true, false, size)
+            .summary("status", None, &machines, "ok")
+            .unwrap();
+        assert!(text.lines().all(|s| s.width() < size), "{text}");
+        assert!(text.contains("TCP open") && !text.contains("HTTPS") && text.contains("Changes"));
+        assert_eq!(text.contains("Target"), size >= 60);
+    }
+    assert!(show("status", &json!({"machines":[]})).contains("No machines"));
+}
+#[test]
+fn sync_keeps_partial_failures_and_hides_routine_fields() {
+    let d = json!({"targets":[{"target":"a","changes":[],"signer":"irrelevant"},
+        {"target":"b","error":"host unavailable"},{"target":"c","skipped":"pending_removal"},
+        {"target":"d","mode":"preview","changes":[".gitconfig"]}]});
+    let output = show("sync", &d);
+    assert!(output.contains("1 failed  /  1 skipped  /  1 pending  /  1 current"));
+    assert!(output.contains("hobo doctor b") && output.contains("Removal pending"));
+    assert!(!output.contains("irrelevant"));
+    assert!(show("sync", &json!({"target":"x","skipped":"paused"})).contains("Paused"));
+}
+#[test]
+fn hide_opaque_revision_not_storage_policy() {
+    let d = json!({"storage":"system","vault":"gh:demo/vault","revision":"opaque"});
+    let text = show("init", &d);
+    assert!(text.contains("System keychain") && !text.contains("opaque"));
+    assert!(show("diff", &json!({"unsynced":false,"machines":[]})).contains("matches last sync"));
+    assert!(show("diff", &json!({"unsynced":null})).contains("No vault linked"));
+}

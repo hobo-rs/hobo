@@ -75,35 +75,6 @@ fn confirm(msg: &str) -> Result<()> {
 fn approve(msg: &str) -> Result<bool> {
     Ok(question(&format!("{msg} [y/N]"))?.eq_ignore_ascii_case("y"))
 }
-fn describe(data: &Snapshot) -> Result<()> {
-    let id = &data.profile.identity;
-    eprintln!(
-        "Git {} <{}> · {} machines",
-        id.name,
-        id.email,
-        data.profile.machines.len()
-    );
-    if let Some(fp) = controller::fingerprint(id)? {
-        eprintln!("SSH {fp} · private backup {}", data.ssh_backup.is_some());
-    }
-    if let Some(key) = &id.signing {
-        eprintln!(
-            "GPG {} · private backup {}",
-            key.fingerprint,
-            data.gpg_backup.is_some()
-        );
-    }
-    for (alias, m) in &data.profile.machines {
-        eprintln!(
-            "  {alias} → {}  login key {}  proxy {:?}",
-            m.host, m.authorize, m.proxy
-        );
-        if let Some(r) = &m.route {
-            eprintln!("    direct SSH  {}@{}  port {}", r.user, r.hostname, r.port);
-        }
-    }
-    Ok(())
-}
 fn apply_controller(data: &Snapshot) -> Result<()> {
     let id = &data.profile.identity;
     for m in data.profile.machines.values() {
@@ -142,7 +113,11 @@ fn apply_controller(data: &Snapshot) -> Result<()> {
     let changes = controller::git_changes(id);
     if !changes.is_empty() {
         for (k, before, after) in &changes {
-            eprintln!("  {k}  {before:?} → {after:?}");
+            eprintln!(
+                "  {k}  {} -> {}",
+                crate::ui::clean(before.as_deref().unwrap_or("Not set")),
+                crate::ui::clean(after)
+            );
         }
         if approve("Apply these global Git settings on this controller?")? {
             for (key, old, value) in changes {
@@ -331,7 +306,11 @@ pub fn run(cmd: IdentityCmd, out: &crate::ui::Output) -> Result<Value> {
         if let Some(path) = gpg_backup {
             data.attach(path, true)?
         }
-        describe(&data)?;
+        out.describe(
+            &data.profile,
+            data.ssh_backup.is_some(),
+            data.gpg_backup.is_some(),
+        )?;
         eprintln!("Keep a separate recovery copy. A lost password cannot be reset.");
         confirm("Create encrypted vault?")?;
         let pass = create_pass()?;
@@ -358,7 +337,11 @@ pub fn run(cmd: IdentityCmd, out: &crate::ui::Output) -> Result<Value> {
             }
             Init { .. } | Pull => {
                 let baseline = vault::fingerprint(&data.profile)?;
-                describe(&data)?;
+                out.describe(
+                    &data.profile,
+                    data.ssh_backup.is_some(),
+                    data.gpg_backup.is_some(),
+                )?;
                 let mut changed = true;
                 if profile_file()?.exists() {
                     let local = profile()?;
@@ -369,9 +352,15 @@ pub fn run(cmd: IdentityCmd, out: &crate::ui::Output) -> Result<Value> {
                             "unsynced local changes; preserve the candidate before pulling"
                         );
                         eprintln!(
-                            "Current SSH {:?} · current GPG {:?}",
-                            controller::fingerprint(&local.identity)?,
-                            local.identity.signing.as_ref().map(|s| &s.fingerprint)
+                            "Current SSH  {}\nCurrent GPG  {}",
+                            controller::fingerprint(&local.identity)?
+                                .as_deref()
+                                .unwrap_or("Not set"),
+                            local
+                                .identity
+                                .signing
+                                .as_ref()
+                                .map_or("Not set", |s| s.fingerprint.as_str())
                         );
                         if local.identity.ssh_public != data.profile.identity.ssh_public {
                             eprintln!(
@@ -429,7 +418,11 @@ pub fn run(cmd: IdentityCmd, out: &crate::ui::Output) -> Result<Value> {
                 if let Some(path) = gpg_backup {
                     data.attach(&path, true)?
                 }
-                describe(&data)?;
+                out.describe(
+                    &data.profile,
+                    data.ssh_backup.is_some(),
+                    data.gpg_backup.is_some(),
+                )?;
                 confirm("Publish this encrypted snapshot?")?;
                 link.revision = checked_write(&store, Some(&rev), &data, &pass)?;
                 link.baseline = vault::fingerprint(&data.profile)?;

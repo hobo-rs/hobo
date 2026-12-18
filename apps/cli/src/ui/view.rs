@@ -1,4 +1,6 @@
 //! Human-readable results. Machine output never passes through these views.
+mod overview;
+mod results;
 use super::{clean, paint};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
@@ -66,6 +68,18 @@ impl Screen {
     fn guide(&self) -> String {
         self.text(if self.fancy { "│  " } else { "   " }, 2)
     }
+    fn finish(mut self) -> String {
+        if self.fancy {
+            let guide = self.guide();
+            let end = self.text("└  ", 2);
+            if let Some(last) = self.lines.last_mut()
+                && let Some(tail) = last.strip_prefix(&guide)
+            {
+                *last = format!("{end}{tail}");
+            }
+        }
+        self.lines.join("\n")
+    }
     fn row(&mut self, key: &str, value: &str) {
         let pad = if self.width < 60 {
             1
@@ -124,10 +138,18 @@ impl Screen {
             self.profile(d);
         } else if d["changes"].is_array() {
             self.plan(cmd, alias, d, status == "review");
-        } else {
+        } else if cmd == "status" {
+            self.machines(list(d, "machines"));
+        } else if cmd == "sync" {
+            if d["skipped"].is_string() {
+                self.sync_rows(std::slice::from_ref(d));
+            } else {
+                self.sync_rows(list(d, "targets"));
+            }
+        } else if !self.result(cmd, d) {
             return None;
         }
-        Some(self.lines.join("\n"))
+        Some(self.finish())
     }
 
     fn probe(&mut self, d: &Value, name: &str, added: bool) {
@@ -234,6 +256,66 @@ impl Screen {
                 self.next(&format!("hobo diff {name}"));
             }
         }
+    }
+
+    pub(super) fn snapshot(
+        mut self,
+        profile: &hobo_core::Profile,
+        ssh: Option<&str>,
+        ssh_backup: bool,
+        gpg_backup: bool,
+    ) -> String {
+        let id = &profile.identity;
+        self.title(Info, "Vault snapshot");
+        self.row("Git", &identity(&clean(&id.name), &clean(&id.email)));
+        for (label, fp, backup) in [
+            ("SSH", ssh, ssh_backup),
+            (
+                "GPG",
+                id.signing.as_ref().map(|s| s.fingerprint.as_str()),
+                gpg_backup,
+            ),
+        ] {
+            if let Some(fp) = fp {
+                self.row(label, &clean(fp));
+            }
+            if backup {
+                self.warn(&format!(
+                    "{label} secret key included in the encrypted backup."
+                ));
+            }
+        }
+        if !ssh_backup && !gpg_backup {
+            self.note("Public settings only. No secret keys included.");
+        }
+        for (alias, m) in &profile.machines {
+            let mut parts = vec![clean(alias)];
+            if m.host != *alias {
+                parts.push(clean(&m.host));
+            }
+            if let Some(port) = m.proxy {
+                parts.push(format!(
+                    "{} :{port}",
+                    m.proxy_kind.scheme().to_ascii_uppercase()
+                ));
+            }
+            if m.authorize {
+                parts.push("Login key selected".into());
+            }
+            self.row("Target", &parts.join("  /  "));
+            if let Some(route) = &m.route {
+                self.row(
+                    "Route",
+                    &format!(
+                        "{}@{}  port {}",
+                        clean(&route.user),
+                        clean(&route.hostname),
+                        route.port
+                    ),
+                );
+            }
+        }
+        self.finish()
     }
 
     fn profile(&mut self, d: &Value) {
