@@ -149,6 +149,7 @@ ForceCommand {command}
         run("git", "config", "--global", "user.signingkey", fpr)
         extra = run("gpgconf", "--list-dirs", "agent-extra-socket").strip()
         server = stack.enter_context(closing(socket.socket()))
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", 0))
         server.listen()
         threading.Thread(target=echo, args=(server,), daemon=True).start()
@@ -181,10 +182,13 @@ exit 0
         hobo("service", "start", "demo", "--local-port", str(server.getsockname()[1]), ok=False)
         assert hobo("doctor", "demo")["loopback_owned"]
         # Allocate a PTY so connect exercises the normal interactive CLI path.
-        cmd = shlex.join([str(BIN), "connect", "demo", "--agent", "--gpg", extra])
+        cmd = shlex.join([str(BIN), "connect", "demo", "--agent", "--gpg", extra, "--ttl", "40"])
         run("script", "-qefc", cmd, "/dev/null", interactive=True)
         forwarded = Path((remote / "forwarded-path").read_text())
         wait_for(lambda: not forwarded.exists())
+        session = hobo("status", "--live")["machines"][0]
+        assert session["configuration"] == "current" and session["tcp"]
+        assert not session["ssh_forward"] and not session["gpg_forward"]
         assert available(reverse)
         assert not list(remote.rglob("*.key"))
         assert not (remote / ".gnupg").exists()
@@ -197,6 +201,17 @@ exit 0
             except ProcessLookupError:
                 pass
         wait_for(lambda: not available(reverse))
+        wait_for(lambda: available(reverse))
+        # Restart the upstream without restarting the tunnel.
+        upstream = server.getsockname()
+        server.shutdown(socket.SHUT_RDWR)
+        server.close()
+        wait_for(lambda: not available(reverse))
+        replacement = stack.enter_context(closing(socket.socket()))
+        replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        replacement.bind(upstream)
+        replacement.listen()
+        threading.Thread(target=echo, args=(replacement,), daemon=True).start()
         wait_for(lambda: available(reverse))
         hobo("service", "stop", "demo")
         wait_for(lambda: not available(reverse))

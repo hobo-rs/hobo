@@ -53,6 +53,9 @@ enum Action {
         gpg: Option<String>,
         #[arg(long)]
         ssh: Option<PathBuf>,
+        /// Close the SSH connection after this many seconds
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+        ttl: Option<u64>,
     },
     /// List local proxy ports without saving them
     Proxy {
@@ -141,7 +144,11 @@ enum Action {
         changes: Changes,
     },
     /// List registered targets
-    Status,
+    Status {
+        /// Probe each registered machine over SSH and compare its configuration
+        #[arg(long)]
+        live: bool,
+    },
     /// Check SSH, dependencies and loopback TCP reachability
     Doctor {
         name: String,
@@ -310,6 +317,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             agent,
             gpg,
             ssh,
+            ttl,
         } => {
             ensure!(interactive, "connect requires an interactive terminal");
             let p = profile()?;
@@ -324,7 +332,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                     machine.host
                 );
             }
-            tunnels::connect(machine, agent, gpg, ssh)?;
+            tunnels::connect(&name, machine, agent, gpg, ssh, ttl)?;
             Ok(json!({"closed":name}))
         }
         Proxy { check, kind } => {
@@ -466,7 +474,10 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             for name in p.machines.keys() {
                 rows.push(match sync(out, &p, name, &changes) {
                     Ok(r) => r,
-                    Err(e) => json!({"target":name,"error":e.to_string()}),
+                    Err(e) if e.to_string() == "cancelled" => return Err(e),
+                    Err(e) => {
+                        json!({"target":name,"error":e.to_string(),"next":["hobo","doctor",name]})
+                    }
                 })
             }
             Ok(
@@ -493,6 +504,10 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                 "retry remove to finish pending removal"
             );
             if flags.apply {
+                ensure!(
+                    tunnels::sessions(&name)? == (false, false),
+                    "close authorized sessions before cleanup"
+                );
                 if forget {
                     service::stop(&name)?;
                 }
@@ -524,10 +539,44 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             }
             Ok(report)
         }
-        Status => {
+        Status { live } => {
             let mut rows = vec![];
-            for (alias, m) in profile()?.machines {
-                rows.push(json!({"alias":alias,"host":m.host,"state":m.state,"proxy":m.proxy,"supervised":tunnels::active(&alias)?}));
+            let p = profile()?;
+            for (alias, m) in &p.machines {
+                let (ssh, gpg) = tunnels::sessions(alias)?;
+                let mut row = json!({"alias":alias,"host":m.host,"state":m.state,"proxy":m.proxy,"supervised":tunnels::active(alias)?,"ssh_forward":ssh,"gpg_forward":gpg});
+                if live {
+                    match target::probe(&m.host, m.proxy, None) {
+                        Ok(probe) => {
+                            row["ssh"] = json!("online");
+                            row["tcp"] = probe["tcp"].clone();
+                            row["loopback_owned"] = probe["loopback_owned"].clone();
+                            if m.state.active() {
+                                row["configuration"] = match p.target(m).and_then(|d| {
+                                    target::execute(
+                                        Some(&m.host),
+                                        "deploy",
+                                        Some(&d),
+                                        None,
+                                        false,
+                                        false,
+                                    )
+                                }) {
+                                    Ok(v) if v["changes"].as_array().is_some_and(Vec::is_empty) => {
+                                        json!("current")
+                                    }
+                                    Ok(_) => json!("changes"),
+                                    Err(_) => json!("check required"),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            row["ssh"] = json!("unavailable");
+                            row["error"] = json!(e.to_string());
+                        }
+                    }
+                }
+                rows.push(row)
             }
             Ok(json!({"machines":rows}))
         }
@@ -536,20 +585,31 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             let m = lookup(&p, &name)?;
             let mut probe = target::probe(&m.host, m.proxy, check_proxy.then_some(m.proxy_kind))?;
             probe["supervised"] = json!(tunnels::active(&name)?);
+            let (ssh, gpg) = tunnels::sessions(&name)?;
+            probe["ssh_forward"] = json!(ssh);
+            probe["gpg_forward"] = json!(gpg);
             if m.proxy.is_none() {
                 probe["tcp"] = Value::Null
             }
             probe["target"] = json!(m.host);
-            if probe["tools"]
-                .as_object()
-                .context("invalid probe")?
-                .values()
-                .any(|v| v == false)
-                || probe["tcp"] == false
-                || probe["loopback_owned"] == false
-                || probe["https"] == false
-            {
-                probe["failed"] = json!(1);
+            let mut issues = Vec::new();
+            for (tool, value) in probe["tools"].as_object().context("invalid probe")? {
+                if value == false
+                    && (p.identity.signing.is_some() || !matches!(tool.as_str(), "gpg" | "gpgconf"))
+                {
+                    issues.push(json!({"code":"MISSING_TOOL","tool":tool,"next":"Install the missing tool on the target"}));
+                }
+            }
+            if probe["tcp"] == false {
+                issues.push(json!({"code":"NO_LISTENER","next":["hobo","daemon",name,"--auto"]}));
+            } else if probe["loopback_owned"] == false {
+                issues.push(json!({"code":"UNSAFE_LISTENER","next":"Check the owner and GatewayPorts policy"}));
+            } else if probe["https"] == false {
+                issues.push(json!({"code":"PROXY_OFFLINE","next":["hobo","proxy","--check"]}));
+            }
+            if !issues.is_empty() {
+                probe["failed"] = json!(issues.len());
+                probe["issues"] = json!(issues);
             }
             Ok(probe)
         }
@@ -569,6 +629,7 @@ fn main() -> std::process::ExitCode {
     let out = cli.output;
     let stage = match &cli.command {
         Action::Doctor { .. } => Some("Checking target"),
+        Action::Status { live: true } => Some("Checking targets"),
         _ => None,
     };
     let (status, mut data, code) = match out.run(stage, || execute(cli.command, &out)) {

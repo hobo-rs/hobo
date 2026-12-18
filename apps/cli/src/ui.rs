@@ -126,7 +126,88 @@ impl Output {
             };
             lines.push(paint(&format!("{icon}  hobo  {status}"), color, tint));
         }
-        rows(data, 0, color, &mut lines);
+        if !self.verbose
+            && let Some(targets) = data.get("targets").and_then(Value::as_array)
+        {
+            let mut changed = 0;
+            let mut skipped = 0;
+            let mut failed = 0;
+            for row in targets {
+                let name = scalar(&row["target"]);
+                let (tint, summary) = if let Some(e) = row.get("error") {
+                    failed += 1;
+                    (31, format!("failed  {}\n    hobo doctor {name}", scalar(e)))
+                } else if let Some(reason) = row.get("skipped") {
+                    skipped += 1;
+                    (33, format!("skipped  {}", scalar(reason)))
+                } else {
+                    let n = row["changes"].as_array().map_or(0, Vec::len);
+                    if n == 0 {
+                        (2, "current".to_owned())
+                    } else {
+                        changed += 1;
+                        (36, format!("{}  {n} files", scalar(&row["mode"])))
+                    }
+                };
+                lines.push(format!("  {name}  {}", paint(&summary, color, tint)));
+                for item in ["login_fingerprint", "retiring_logins", "signer"] {
+                    if row
+                        .get(item)
+                        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+                    {
+                        lines.push(format!("    {item}  {}", scalar(&row[item])));
+                    }
+                }
+            }
+            let current = targets.len() - changed - skipped - failed;
+            lines.push(format!(
+                "{changed} with changes   {current} current   {skipped} skipped   {failed} failed"
+            ));
+        } else if !self.verbose
+            && fancy
+            && let Some(machines) = data.get("machines").and_then(Value::as_array)
+            && !machines.is_empty()
+            && machines.iter().all(|m| m.get("state").is_some())
+        {
+            lines.push(paint(
+                "  Target  ·  SSH  ·  Proxy  ·  Session  ·  Configuration",
+                color,
+                36,
+            ));
+            for m in machines {
+                let name = scalar(&m["alias"]);
+                let ssh = m["ssh"].as_str().unwrap_or("unchecked");
+                let proxy = if m["proxy"].is_null() {
+                    "off"
+                } else if m["loopback_owned"] == true && m["tcp"] == true {
+                    "TCP open"
+                } else if m["tcp"] == false {
+                    "closed"
+                } else if m["supervised"] == true {
+                    "supervised"
+                } else {
+                    "unchecked"
+                };
+                let auth = match (m["ssh_forward"] == true, m["gpg_forward"] == true) {
+                    (true, true) => "SSH + GPG",
+                    (true, false) => "SSH",
+                    (false, true) => "GPG",
+                    _ => "none",
+                };
+                let config = m["configuration"]
+                    .as_str()
+                    .or(m["state"].as_str())
+                    .unwrap_or("unknown");
+                lines.push(format!(
+                    "  {name}  ·  {ssh}  ·  {proxy}  ·  {auth}  ·  {config}"
+                ));
+                if let Some(error) = m.get("error") {
+                    lines.push(format!("    {}", scalar(error)))
+                }
+            }
+        } else {
+            rows(data, 0, color, &mut lines);
+        }
         lines.join("\n")
     }
 }

@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn lockfile(alias: &str) -> Result<File> {
+fn lockfile(alias: &str, kind: &str) -> Result<File> {
     ensure!(slug(alias), "unsafe alias");
-    let dir = local::dir()?.join("run");
+    let dir = local::dir()?.join("run").join(kind);
     fs::create_dir_all(&dir)?;
     Ok(File::options()
         .read(true)
@@ -22,12 +22,27 @@ fn lockfile(alias: &str) -> Result<File> {
         .open(dir.join(format!("{alias}.lock")))?)
 }
 pub fn active(alias: &str) -> Result<bool> {
-    let f = lockfile(alias)?;
+    in_use(alias, "")
+}
+fn in_use(alias: &str, kind: &str) -> Result<bool> {
+    let f = lockfile(alias, kind)?;
     match f.try_lock() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
         Err(e) => Err(e.into()),
     }
+}
+pub fn sessions(alias: &str) -> Result<(bool, bool)> {
+    Ok((in_use(alias, "ssh")?, in_use(alias, "gpg")?))
+}
+fn grant(alias: &str, kind: &str, enabled: bool) -> Result<Option<File>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let f = lockfile(alias, kind)?;
+    f.try_lock_shared()
+        .context("could not register authorization")?;
+    Ok(Some(f))
 }
 fn backoff(current: u64, healthy: bool) -> u64 {
     if healthy {
@@ -70,7 +85,7 @@ impl Tunnel {
         let remote = m.proxy.context("register a proxy port first")?;
         ensure!(remote > 0, "invalid remote port");
         dedicated(&m.host, None)?;
-        let lock = lockfile(alias)?;
+        let lock = lockfile(alias, "")?;
         lock.try_lock()
             .context("already supervised; check hobo status")?;
         let mut command = target::ssh(&m.host)?;
@@ -137,8 +152,17 @@ impl Drop for Tunnel {
         }
     }
 }
-pub fn connect(m: &Machine, agent: bool, gpg: Option<String>, bin: Option<PathBuf>) -> Result<()> {
+pub fn connect(
+    alias: &str,
+    m: &Machine,
+    agent: bool,
+    gpg: Option<String>,
+    bin: Option<PathBuf>,
+    ttl: Option<u64>,
+) -> Result<()> {
     let mut cmd = target::ssh_with(&m.host, bin.as_deref(), agent)?;
+    let _ssh = grant(alias, "ssh", agent)?;
+    let _gpg = grant(alias, "gpg", gpg.is_some())?;
     cmd.arg("-tt");
     if let Some(path) = gpg {
         dedicated(&m.host, bin.as_deref())?;
@@ -181,7 +205,24 @@ pub fn connect(m: &Machine, agent: bool, gpg: Option<String>, bin: Option<PathBu
     } else {
         cmd.args(["-o", "ClearAllForwardings=yes", &m.host]);
     }
-    ensure!(cmd.status()?.success(), "SSH session failed");
+    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    let status = if let Some(seconds) = ttl {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed() >= Duration::from_secs(seconds) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("session time limit reached; SSH connection closed")
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    } else {
+        child.wait()?
+    };
+    ensure!(status.success(), "SSH session failed");
     Ok(())
 }
 #[cfg(test)]
