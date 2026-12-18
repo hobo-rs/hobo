@@ -90,7 +90,7 @@ def check():
         known = base / "known"
         known.write_text(f"[127.0.0.1]:{ssh_port} " + (controller / "host.pub").read_text())
         config = base / "config"
-        config.write_text(f"""Host demo
+        config.write_text(f"""Host demo second
   IdentityFile {controller}/login
 Host fixture-git
   IdentityFile {remote}/git.pub
@@ -199,16 +199,23 @@ exit 0
         assert available(reverse)
         assert not list(remote.rglob("*.key"))
         assert not (remote / ".gnupg").exists()
-        # Kill only this test sshd's sessions, preserving the proxy supervisor.
+        # Establish a second target after recording the first tunnel's sshd sessions.
         sessions = Path(f"/proc/{daemon.pid}/task/{daemon.pid}/children").read_text().split()
         assert sessions
+        second = port()
+        hobo("add", "second", "--proxy", str(second))
+        hobo("service", "start", "second", "--local-port", str(server.getsockname()[1]))
+        stack.callback(hobo, "service", "stop", "second")
+        wait_for(lambda: available(second))
         for pid in sessions:
             try:
                 os.kill(int(pid), signal.SIGTERM)
             except ProcessLookupError:
                 pass
         wait_for(lambda: not available(reverse))
+        assert available(second)
         wait_for(lambda: available(reverse))
+        assert available(second)
         # Restart the upstream without restarting the tunnel.
         upstream = server.getsockname()
         server.shutdown(socket.SHUT_RDWR)
@@ -220,11 +227,16 @@ exit 0
         replacement.listen()
         threading.Thread(target=echo, args=(replacement,), daemon=True).start()
         wait_for(lambda: available(reverse))
+        wait_for(lambda: available(second))
         hobo("service", "stop", "demo")
         wait_for(lambda: not available(reverse))
+        assert available(second)
+        hobo("service", "stop", "second")
+        wait_for(lambda: not available(second))
         hobo("restore", "demo", "--apply", "--accept-signing")
         assert not (remote / ".gitconfig").exists()
-        assert hobo("sync", "--all", "--apply")["targets"][0]["skipped"] == "paused"
+        assert hobo("sync", "--all")["targets"][0]["skipped"] == "paused"
+        assert not (remote / ".gitconfig").exists()
 
 
 if __name__ == "__main__":

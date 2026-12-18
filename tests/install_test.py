@@ -7,6 +7,8 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
+import zipfile
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -75,6 +77,33 @@ def exercise(tmp, release, tag, shell):
             assert binary.read_bytes() == original
     finally:
         checksums.write_bytes(good)
+    # The hash matches, but the archive contains a symlink instead of a binary.
+    archive = release / asset
+    pristine = archive.read_bytes()
+    try:
+        if windows:
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("LICENSE", b"data")
+                link = zipfile.ZipInfo("hobo.exe")
+                link.create_system = 3
+                link.external_attr = 0o120777 << 16
+                z.writestr(link, b"LICENSE")
+        else:
+            with tarfile.open(archive, "w:gz") as t:
+                t.addfile(tarfile.TarInfo("LICENSE"))
+                link = tarfile.TarInfo("hobo")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "LICENSE"
+                t.addfile(link)
+        checksums.write_bytes(manifest(release, [asset]))
+        run(ok=False)
+        assert binary.read_bytes() == original
+        archive.unlink()
+        run(ok=False)
+        assert binary.read_bytes() == original
+    finally:
+        archive.write_bytes(pristine)
+        checksums.write_bytes(good)
     binary.write_bytes(b"unmanaged")
     run(ok=False)
     assert binary.read_bytes() == b"unmanaged"
@@ -115,3 +144,5 @@ if __name__ == "__main__":
             tmp = base / shell
             tmp.mkdir()
             exercise(tmp, dest, tag, shell)
+        if args.archive:
+            assert dest.joinpath(asset).read_bytes() == args.archive.read_bytes()

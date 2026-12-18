@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/assets.yaml'
       - 'scripts/package.py'
+      - 'tests/install_test.py'
       - 'install.sh'
       - 'install.ps1'
 
