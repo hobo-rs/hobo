@@ -1,3 +1,4 @@
+mod identity;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use hobo_core::{Deployment, Machine, Profile, slug, valid_host};
@@ -40,6 +41,8 @@ struct Changes {
 }
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    Identity(identity::IdentityCmd),
     /// Collect Git settings and public keys into a local profile
     Collect {
         #[arg(long)]
@@ -167,9 +170,10 @@ fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
     f.write_all(&serde_json::to_vec_pretty(&data)?)?;
     Ok(json!({"exported":name,"file":path}))
 }
-fn execute(action: Action) -> Result<Value> {
+fn execute(action: Action, interactive: bool) -> Result<Value> {
     use Action::*;
     match action {
+        Identity(cmd) => identity::run(cmd, interactive),
         Collect { ssh_public } => {
             let file = profile_file()?;
             let identity = local::collect(ssh_public.as_deref())?;
@@ -221,7 +225,7 @@ fn execute(action: Action) -> Result<Value> {
         Diff { name: None } => {
             let p = profile()?;
             Ok(
-                json!({"git":p.identity.name,"email":p.identity.email,"machines":p.machines.keys().collect::<Vec<_>>(),"fingerprint":p.identity.signing.map(|s|s.fingerprint)}),
+                json!({"unsynced":identity::dirty()?,"git":p.identity.name,"email":p.identity.email,"machines":p.machines.keys().collect::<Vec<_>>(),"fingerprint":p.identity.signing.map(|s|s.fingerprint)}),
             )
         }
         Sync {
@@ -315,7 +319,13 @@ fn render(value: &Value, plain: bool) -> String {
 }
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    let (status, data, code) = match execute(cli.command) {
+    let (status, data, code) = match execute(
+        cli.command,
+        !cli.json
+            && !cli.no_input
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal(),
+    ) {
         Ok(v) if v["failed"].as_u64().unwrap_or(0) > 0 => ("partial", v, 3),
         Ok(v) => ("ok", v, 0),
         Err(e) => ("error", json!({"error":e.to_string()}), 1),

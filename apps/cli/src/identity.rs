@@ -1,0 +1,298 @@
+use super::{profile, profile_file};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Subcommand;
+use hobo_platform::{
+    local,
+    vault::{self, Snapshot, Store},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+use zeroize::Zeroizing;
+
+#[derive(Subcommand)]
+pub enum IdentityCmd {
+    /// Link gh:owner/private-repo or file:/absolute/path.age. Creation requires --create
+    Init {
+        source: String,
+        #[arg(long)]
+        create: bool,
+    },
+    /// Encrypt and upload this controller profile; preserve previous backups by default
+    Push {
+        #[arg(long)]
+        ssh_backup: Option<PathBuf>,
+        #[arg(long)]
+        gpg_backup: Option<PathBuf>,
+    },
+    /// Apply the latest verified snapshot to the local Hobo profile
+    Pull,
+    /// Forget the stored vault password for this device
+    Lock,
+    /// Change the vault password for the current snapshot
+    Passwd,
+    /// Restore explicitly backed-up files into a new private directory
+    Recover { directory: PathBuf },
+}
+#[derive(Serialize, Deserialize)]
+struct Link {
+    source: String,
+    revision: String,
+    baseline: String,
+    preference: String,
+}
+fn link_file() -> Result<PathBuf> {
+    Ok(local::dir()?.join("link.json"))
+}
+pub fn dirty() -> Result<Option<bool>> {
+    if !link_file()?.exists() {
+        return Ok(None);
+    }
+    let link: Link = local::read(&link_file()?)?;
+    Ok(Some(link.baseline != vault::fingerprint(&profile()?)?))
+}
+fn question(msg: &str) -> Result<String> {
+    eprint!("{msg} ");
+    io::stderr().flush()?;
+    let mut s = String::new();
+    io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_owned())
+}
+fn confirm(msg: &str) -> Result<()> {
+    ensure!(
+        question(&format!("{msg} [y/N]"))?.eq_ignore_ascii_case("y"),
+        "cancelled"
+    );
+    Ok(())
+}
+fn secret(prompt: &str) -> Result<Zeroizing<String>> {
+    Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+}
+fn create_pass() -> Result<Zeroizing<String>> {
+    let p = secret("New vault password: ")?;
+    ensure!(p.chars().count() >= 12, "use at least 12 characters");
+    ensure!(p == secret("Repeat password: ")?, "passwords did not match");
+    Ok(p)
+}
+fn credential(source: &str) -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(
+        "hobo-vault",
+        &vault::hash(source.as_bytes()),
+    )?)
+}
+fn forget(link: &mut Link) -> Result<()> {
+    if link.preference == "system" {
+        match credential(&link.source)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    link.preference.clear();
+    Ok(())
+}
+fn choose(link: &mut Link, pass: &str) -> Result<()> {
+    if !link.preference.is_empty() {
+        return Ok(());
+    }
+    let answer = question("Remember here? 1 system keychain / 2 this process / 3 always ask [2]")?;
+    link.preference = match answer.as_str() {
+        "1" => match credential(&link.source).and_then(|e| Ok(e.set_password(pass)?)) {
+            Ok(()) => "system",
+            Err(_) => {
+                eprintln!("System storage unavailable; password retained only for this process.");
+                "process"
+            }
+        },
+        "3" => "ask",
+        _ => "process",
+    }
+    .into();
+    Ok(())
+}
+fn open(link: &mut Link, bytes: &[u8]) -> Result<(Snapshot, Zeroizing<String>)> {
+    if link.preference == "system" {
+        if let Ok(pass) = credential(&link.source).and_then(|e| Ok(e.get_password()?)) {
+            let pass = Zeroizing::new(pass);
+            if let Ok(s) = Snapshot::open(bytes, &pass) {
+                return Ok((s, pass));
+            }
+        }
+        eprintln!("Stored credential unavailable or expired. Unlock manually.");
+    }
+    let p = secret("Vault password: ")?;
+    let snap = Snapshot::open(bytes, &p)?;
+    if link.preference == "system" {
+        forget(link)?
+    }
+    Ok((snap, p))
+}
+fn checked_write(
+    store: &Store,
+    revision: Option<&str>,
+    data: &Snapshot,
+    pass: &str,
+) -> Result<String> {
+    let bytes = data.seal(pass)?;
+    let check = Snapshot::open(&bytes, pass)?;
+    ensure!(
+        check.profile == data.profile
+            && check.ssh_backup == data.ssh_backup
+            && check.gpg_backup == data.gpg_backup,
+        "vault roundtrip mismatch"
+    );
+    store.put(revision, &bytes)
+}
+pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
+    use IdentityCmd::*;
+    let file = link_file()?;
+    let mut link: Link = if let Init { source, .. } = &cmd {
+        ensure!(!file.try_exists()?, "already linked; use pull or push");
+        Link {
+            source: source.clone(),
+            revision: String::new(),
+            baseline: String::new(),
+            preference: String::new(),
+        }
+    } else {
+        local::read(&file).context("initialize a vault first")?
+    };
+    if matches!(cmd, Lock) {
+        forget(&mut link)?;
+        local::save(&file, &link)?;
+        return Ok(json!({"locked":true}));
+    }
+    ensure!(
+        interactive,
+        "vault operations require a private interactive terminal"
+    );
+    let token = if link.source.starts_with("gh:") {
+        secret("GitHub token (private repository only): ")?
+    } else {
+        Zeroizing::new(String::new())
+    };
+    let store = Store::new(&link.source, token)?;
+    let remote = store.read()?;
+    if matches!(cmd, Init { create: true, .. }) {
+        ensure!(remote.is_none(), "vault already exists; omit --create");
+        let p = if profile_file()?.exists() {
+            profile()?
+        } else {
+            hobo_core::Profile {
+                schema: 1,
+                identity: local::collect(None)?,
+                machines: Default::default(),
+            }
+        };
+        eprintln!(
+            "Git {} <{}> · {} machines · no private key files",
+            p.identity.name,
+            p.identity.email,
+            p.machines.len()
+        );
+        confirm("Create encrypted vault?")?;
+        let pass = create_pass()?;
+        let data = Snapshot::new(p);
+        link.revision = checked_write(&store, None, &data, &pass)?;
+        link.baseline = vault::fingerprint(&data.profile)?;
+        local::save(&profile_file()?, &data.profile)?;
+        choose(&mut link, &pass)?;
+    } else {
+        let (rev, bytes) =
+            remote.context("vault not found; only use init --create for a new repository")?;
+        if matches!(cmd, Push { .. } | Passwd) {
+            ensure!(
+                rev == link.revision,
+                "remote changed; compare and pull first"
+            )
+        }
+        let (mut data, mut pass) = open(&mut link, &bytes)?;
+        match cmd {
+            Recover { directory } => {
+                confirm("Extract private backup files to a new directory on this controller?")?;
+                data.recover(&directory)?;
+                return Ok(json!({"recovered":directory}));
+            }
+            Init { .. } | Pull => {
+                let baseline = vault::fingerprint(&data.profile)?;
+                if profile_file()?.exists() {
+                    let local = profile()?;
+                    let current = vault::fingerprint(&local)?;
+                    if current != baseline {
+                        ensure!(
+                            link.baseline.is_empty() || current == link.baseline,
+                            "unsynced local changes; preserve the candidate before pulling"
+                        );
+                        eprintln!(
+                            "Incoming Git {} <{}> · {} machines · signer {:?}",
+                            data.profile.identity.name,
+                            data.profile.identity.email,
+                            data.profile.machines.len(),
+                            data.profile
+                                .identity
+                                .signing
+                                .as_ref()
+                                .map(|s| &s.fingerprint)
+                        );
+                        if local.identity.ssh_public != data.profile.identity.ssh_public {
+                            eprintln!(
+                                "SSH identity changed. The current SSH key files will not be replaced."
+                            )
+                        }
+                        confirm("Replace the local Hobo profile?")?;
+                    }
+                }
+                local::save(&profile_file()?, &data.profile)?;
+                link.revision = rev;
+                link.baseline = baseline;
+            }
+            Push {
+                ssh_backup,
+                gpg_backup,
+            } => {
+                let p = profile()?;
+                if data.ssh_backup.is_some()
+                    && data.profile.identity.ssh_public != p.identity.ssh_public
+                {
+                    ensure!(
+                        ssh_backup.is_some(),
+                        "supply the updated SSH backup explicitly"
+                    )
+                }
+                if data.gpg_backup.is_some() && data.profile.identity.signing != p.identity.signing
+                {
+                    ensure!(
+                        gpg_backup.is_some(),
+                        "supply the updated GPG backup explicitly"
+                    )
+                }
+                data.profile = p;
+                if ssh_backup.is_some() || gpg_backup.is_some() {
+                    confirm(
+                        "Include explicitly selected private backup files in the encrypted vault?",
+                    )?;
+                }
+                if let Some(path) = ssh_backup {
+                    data.attach(&path, false)?
+                }
+                if let Some(path) = gpg_backup {
+                    data.attach(&path, true)?
+                }
+                link.revision = checked_write(&store, Some(&rev), &data, &pass)?;
+                link.baseline = vault::fingerprint(&data.profile)?;
+            }
+            Passwd => {
+                eprintln!("Previous Git revisions will remain decryptable with the old password.");
+                pass = create_pass()?;
+                link.revision = checked_write(&store, Some(&rev), &data, &pass)?;
+                forget(&mut link)?;
+            }
+            Lock => bail!("unexpected lock"),
+        }
+        choose(&mut link, &pass)?;
+    }
+    local::save(&file, &link)?;
+    Ok(json!({"vault":link.source,"revision":link.revision,"storage":link.preference}))
+}

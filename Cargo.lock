@@ -1026,6 +1026,7 @@ dependencies = [
  "ctrlc",
  "hobo-core",
  "hobo-platform",
+ "keyring",
  "rpassword",
  "serde",
  "serde_json",

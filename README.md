@@ -25,3 +25,12 @@ The profile under `~/.hobo` (override with `HOBO_HOME`) contains public identity
 Target writes require `--apply`. Signing key changes require `--accept-signing`. Run the same command without these options first to preview. `clean` removes managed blocks, `restore` also removes an empty authorized_keys file originally created by Hobo. Both preserve unrelated manual edits and stop on conflicts. `remove` cleans before deleting the local registration. `export dev -o bundle.json` creates a public-only bundle for `hobo setup bundle.json` on Linux. Use `--json` for scripts.
 
 The proxy option writes Bash HTTP proxy settings pointing at the selected loopback port. Provide the actual tunnel separately. Signing uses the account's GPG agent or a forwarded agent. Do not forward credentials to an untrusted host.
+
+## Controller sync
+
+Use a dedicated private GitHub repository. Run `hobo init gh:owner/repo --create` once, then `hobo init gh:owner/repo` on another trusted controller. Use `hobo push` and `hobo pull` explicitly. For offline use, replace the repository with `file:/absolute/path/identity.age` (Windows example `file:C:\Private\identity.age`). Select a fresh path in a private directory.
+
+- The CLI prompts for the GitHub token at runtime. Limit it to Contents access for the selected repository. The master password is independent. Select system credential storage only on trusted devices. Process-only and always-ask retain nothing after exit. `hobo lock` forgets saved credentials; it cannot retract restored keys.
+- The default payload is the profile. Only include your own backup files explicitly with `push --ssh-backup FILE` or `push --gpg-backup FILE`. These expect an OpenSSH private file or an armored secret-key export. Backups are opaque and not matched to the public key automatically. Verify key fingerprints yourself. Existing backups are carried forward.
+- `pull` updates Hobo's profile, never overwrites live key files. Use `recover NEW_DIRECTORY` to materialize backups separately. Protect that directory. A compromised authorized controller can use the same credentials.
+- `passwd` re-encrypts the latest snapshot. Old ciphertext remains decryptable with the old password in Git history. Keep independent recovery copies. Do not rely on this development build as your only backup.
