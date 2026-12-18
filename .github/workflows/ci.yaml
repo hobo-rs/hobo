@@ -55,6 +55,10 @@ jobs:
         run: |
           cargo build --locked --bin hobo
           ssh-agent python3 tests/ssh_e2e.py
+      - name: Exercise two controllers in pseudo-terminals
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        run: python3 tests/controller_pty.py
       - name: Exercise the candidate installer offline
         shell: bash
         run: |
