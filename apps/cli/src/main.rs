@@ -529,6 +529,17 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                     local::save(&profile_file()?, &p)?;
                 }
             }
+            let startup = if forget {
+                service::unregister_managed(&name, flags.apply).map_err(|e| {
+                    if flags.apply {
+                        anyhow::anyhow!("removal pending; check startup registration: {e}")
+                    } else {
+                        e
+                    }
+                })?
+            } else {
+                None
+            };
             let mut report =
                 apply(out, Some(&lookup(&p, &name)?.host), op, None, &flags).map_err(|e| {
                     if forget && flags.apply {
@@ -537,6 +548,9 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                         e
                     }
                 })?;
+            if let Some(entry) = startup {
+                report["startup"] = entry;
+            }
             if forget && flags.apply {
                 p.machines.remove(&name);
                 local::save(&profile_file()?, &p)?;

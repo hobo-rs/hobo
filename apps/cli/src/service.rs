@@ -226,13 +226,25 @@ fn systemd(name: &str, enabled: bool) -> Result<()> {
     }
     Ok(())
 }
+fn receipt_path(name: &str) -> Result<PathBuf> {
+    ensure!(slug(name), "invalid alias");
+    Ok(local::dir()?.join("startup").join(format!("{name}.json")))
+}
+
+pub fn unregister_managed(name: &str, apply: bool) -> Result<Option<Value>> {
+    // A custom profile cannot install or own a login entry.
+    if std::env::var_os("HOBO_HOME").is_some() || !receipt_path(name)?.try_exists()? {
+        return Ok(None);
+    }
+    registration(name, None, apply).map(Some)
+}
 fn registration(name: &str, port: Option<u16>, apply: bool) -> Result<Value> {
     ensure!(
         std::env::var_os("HOBO_HOME").is_none(),
         "login startup uses the default Hobo directory"
     );
     let path = startup_path(name, &local::home()?)?;
-    let receipt = local::dir()?.join("startup").join(format!("{name}.json"));
+    let receipt = receipt_path(name)?;
     let exe = std::env::current_exe()?;
     if let Some(p) = port {
         let profile = profile()?;

@@ -131,3 +131,69 @@ fn redirected_output_does_not_prompt_or_animate() {
     assert!(err.contains("interactive terminal"));
     assert!(!err.contains(['\r', '\x1b']));
 }
+
+#[cfg(unix)]
+#[test]
+fn remove_only_unregisters_unchanged_owned_startup_entries() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".hobo");
+    fs::create_dir(&config).unwrap();
+    let ctl = home.path().join("systemctl");
+    fs::write(&ctl, "#!/bin/sh\necho \"$@\" >> \"$HOME/actions\"\n").unwrap();
+    fs::set_permissions(ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(config.join("profile.json"),
+        r#"{"schema":1,"identity":{"name":"X","email":"x@example.org"},"machines":{"demo":{"host":"example.invalid","proxy":17897}}}"#).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hobo"))
+            .env_remove("HOBO_HOME")
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let install = ["service", "install", "demo", "--local-port", "7897"];
+    let preview = run(&install);
+    let entry = std::path::Path::new(preview["result"]["entry"].as_str().unwrap());
+    assert!(entry.starts_with(home.path()) && !entry.exists());
+    assert_eq!(run(&[&install[..], &["--apply"]].concat())["exitCode"], 0);
+    let receipt = config.join("startup/demo.json");
+    let original = fs::read(entry).unwrap();
+    assert!(receipt.is_file());
+    fs::write(entry, "manually edited").unwrap();
+    let remove = ["remove", "demo", "--apply"];
+    let error = run(&remove);
+    assert!(
+        error["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("entry changed"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(entry).unwrap(), "manually edited");
+    assert!(receipt.exists());
+    fs::write(entry, original).unwrap();
+    let pending = run(&remove);
+    assert!(
+        pending["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("removal pending"),
+        "{pending}"
+    );
+    assert!(!receipt.exists() && !entry.exists());
+    // A replacement file without a receipt is not ours, even on retry.
+    fs::write(entry, "user owned").unwrap();
+    assert_eq!(run(&remove)["exitCode"], 1);
+    assert_eq!(fs::read_to_string(entry).unwrap(), "user owned");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        fs::read_to_string(home.path().join("actions")).unwrap(),
+        "--user enable hobo-demo.service\n--user disable hobo-demo.service\n"
+    );
+}

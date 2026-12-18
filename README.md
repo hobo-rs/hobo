@@ -52,7 +52,7 @@ hobo service install dev --local-port 7897  # preview, then repeat with --apply
 hobo service uninstall dev                 # preview, then repeat with --apply
 ```
 
-`service start` runs independently until stopped. Check actual HTTPS connectivity to github.com with `doctor --check-proxy`. Optional login startup uses the default profile, a stable executable location, and a Windows Startup shortcut, Linux user systemd unit, or macOS LaunchAgent. Registration takes effect at the next login. Stop and unregister before moving the executable or removing the target. Startup never enables agent forwarding.
+`service start` runs independently until stopped. Check actual HTTPS connectivity to github.com with `doctor --check-proxy`. Optional login startup uses the default profile, a stable executable location, and a Windows Startup shortcut, Linux user systemd unit, or macOS LaunchAgent. Registration takes effect at the next login. Stop and unregister before moving the executable. `remove --apply` stops supervision and unregisters an unchanged Hobo login entry on this controller, even when the target is offline. A modified entry is preserved and removal stays pending. Startup never enables agent forwarding.
 
 Agent forwarding is session-only and opt-in. An authorized destination can request operations from your agents while connected. Load only the keys needed. Optionally pass `--ttl 3600` to close the SSH session after an hour. On Windows use Git Bash with its SSH agent and pass `--ssh "C:/Program Files/Git/usr/bin/ssh.exe"` to connect when using Git's GnuPG extra socket.
 
