@@ -60,6 +60,8 @@ Agent forwarding is session-only and opt-in. An authorized destination can reque
 
 ## Controller sync
 
+`hobo add dev --share-route` records only the resolved direct SSH hostname, user and port for this alias. On a second controller, review the destination before approving a new local SSH entry. Hobo skips conflicting rules, custom commands and jump hosts. Configure those locally. Verify host fingerprints independently before first use. No SSH config file, key paths, agent settings or executable SSH directives travel in this route.
+
 Run `hobo init` without a source for guided setup. Arrow keys choose among local keys and password storage options. Use `--plain` for numbered choices, `--no-motion` for static progress and `--json` for noninteractive output.
 
 Use a dedicated private GitHub repository. Run `hobo init gh:owner/repo --create` once, then `hobo init gh:owner/repo` on another trusted controller. Use `hobo push` and `hobo pull` explicitly. For offline use, replace the repository with `file:/absolute/path/identity.age` (Windows example `file:C:\Private\identity.age`). Select a fresh path in a private directory.

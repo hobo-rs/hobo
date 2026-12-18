@@ -155,7 +155,14 @@ ForceCommand {command}
         threading.Thread(target=echo, args=(server,), daemon=True).start()
         reverse = port()
         hobo("collect", "--ssh-public", "git.pub")
-        hobo("add", "demo", "--proxy", str(reverse))
+        hobo("add", "demo", "--proxy", str(reverse), "--share-route")
+        bundle = controller / "bundle.json"
+        hobo("export", "demo", "-o", str(bundle))
+        public = json.loads(bundle.read_bytes())
+        assert "route" not in public and "machines" not in public
+        stored = json.loads((controller / "hobo/profile.json").read_bytes())["machines"]["demo"]
+        assert stored["route"] == {"hostname": "127.0.0.1", "port": ssh_port,
+                                   "user": getpass.getuser()}
         (remote / ".bashrc").write_text(f"""case "$-" in *i*) ;; *) return;; esac
 set -eu
 export GIT_SSH_COMMAND="/usr/bin/ssh -F {config}"

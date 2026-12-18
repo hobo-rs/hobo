@@ -164,6 +164,13 @@ test ! -d "$GNUPGHOME/private-keys-v1.d"
         (self.home/".bashrc").symlink_to("/dev/null")
         self.request(expected=1)
 
+    def test_missing_baseline_never_reports_cleanup(self):
+        self.apply()
+        (self.home / ".config/hobo/deployment.json").unlink()
+        self.request("clean", expected=1)
+        self.request("restore", expected=1)
+        self.assertIn("17897", (self.home / ".bashrc").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,8 @@ pub struct Signing {
 #[serde(deny_unknown_fields)]
 pub struct Machine {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
     #[serde(default)]
     pub proxy: Option<u16>,
     #[serde(default, skip_serializing_if = "ProxyKind::is_http")]
@@ -34,6 +36,23 @@ pub struct Machine {
     pub authorize: bool,
     #[serde(default, skip_serializing_if = "Lifecycle::active")]
     pub state: Lifecycle,
+}
+/// Portable direct connection data only. No SSH commands or local paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub hostname: String,
+    pub user: String,
+    pub port: u16,
+}
+impl Route {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            slug(&self.hostname) && slug(&self.user) && self.port > 0,
+            "invalid direct SSH route"
+        );
+        Ok(())
+    }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -175,6 +194,13 @@ impl Profile {
         ensure!(self.schema == 1, "unsupported profile schema");
         self.identity.validate()?;
         for (alias, m) in &self.machines {
+            if let Some(route) = &m.route {
+                route.validate()?;
+                ensure!(
+                    slug(&m.host),
+                    "portable SSH routes require a plain SSH alias"
+                );
+            }
             ensure!(
                 slug(alias) && valid_host(&m.host) && m.proxy != Some(0),
                 "invalid machine"

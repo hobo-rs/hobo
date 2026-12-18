@@ -207,6 +207,9 @@ def transaction(request, action):
     after, manifest = {}, {}
     for path in paths:
         baseline = records.get(str(path), {})
+        if not baseline and path in (auth, rc, git_file):
+            check(begin not in (before[path] or b"") and end not in (before[path] or b""),
+                  f"untracked Hobo block: {path}")
         if "mode" in baseline:
             check(baseline["mode"] == modes[path], f"manual permission change: {path}")
         value, record = merge(path, before[path], records.get(str(path)),

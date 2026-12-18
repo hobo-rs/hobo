@@ -95,6 +95,9 @@ enum Action {
         proxy_kind: Option<ProxyKind>,
         #[arg(long)]
         login_key: bool,
+        /// Include this SSH alias's direct HostName, User and Port in the encrypted profile
+        #[arg(long)]
+        share_route: bool,
     },
     /// Export the filtered public target bundle
     Export {
@@ -420,6 +423,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             proxy,
             proxy_kind,
             login_key,
+            share_route,
         } => {
             let mut p = profile()?;
             ensure!(valid_host(&host), "invalid host");
@@ -431,6 +435,11 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
                 "invalid or duplicate machine"
             );
             let machine = Machine {
+                route: if share_route {
+                    Some(hobo_platform::routes::read(&host)?)
+                } else {
+                    None
+                },
                 host,
                 proxy,
                 proxy_kind: proxy_kind.unwrap_or_default(),

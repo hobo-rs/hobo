@@ -97,12 +97,33 @@ fn describe(data: &Snapshot) -> Result<()> {
         eprintln!(
             "  {alias} → {}  login key {}  proxy {:?}",
             m.host, m.authorize, m.proxy
-        )
+        );
+        if let Some(r) = &m.route {
+            eprintln!("    direct SSH  {}@{}  port {}", r.user, r.hostname, r.port);
+        }
     }
     Ok(())
 }
 fn apply_controller(data: &Snapshot) -> Result<()> {
     let id = &data.profile.identity;
+    for m in data.profile.machines.values() {
+        if let Some(r) = &m.route
+            && m.state.active()
+        {
+            match hobo_platform::routes::plan(&m.host, r) {
+                Ok(Some(plan)) => {
+                    if approve(&format!(
+                        "Append direct SSH alias {} for {}@{} port {} to ~/.ssh/config?",
+                        m.host, r.user, r.hostname, r.port
+                    ))? {
+                        plan.apply()?;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("Skipping SSH alias {}. {e}", m.host),
+            }
+        }
+    }
     if data.ssh_backup.is_some()
         && approve("Restore the selected SSH key beside existing keys in ~/.ssh/hobo?")?
     {
