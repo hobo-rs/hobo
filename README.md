@@ -1,106 +1,127 @@
 # Hobo
 
-Portable development identity for SSH-accessible Linux machines. **Early development.** The [design documents](https://github.com/hobo-rs/design-docs) describe the intended product. Use a disposable target first.
+**English** · [简体中文](README_CN.md) · [Releases](https://github.com/hobo-rs/hobo/releases) · [Issues](https://github.com/hobo-rs/hobo/issues)
 
-## Develop
+**Set up Git, SSH, GPG and a proxy on remote Linux machines without copying private keys to them.**
 
-Build a complete controller with stable Rust, Cargo and rustup. From the workspace root run:
+Install the Hobo CLI on your computer, point it at an existing SSH alias and review the changes before deploying. Then connect to pull code and sign commits. The server needs no permanent Hobo installation.
+
+## Features
+
+- 🪪 **Git identity** — Reuse your name, email, default branch and signing key fingerprint across servers.
+- 🔑 **SSH and GPG forwarding** — Authenticate with Git hosts and sign commits and tags through your local agents.
+- 🌐 **Proxy tunnels** — Share a local HTTP, HTTPS or SOCKS5 proxy over SSH with automatic reconnection.
+- 🔍 **Change previews** — See which files will change and spot conflicts before applying anything.
+- 🔐 **Encrypted sync** — Share a profile between trusted computers using a private GitHub repository or a local file.
+- ↩️ **Restore** — Undo Hobo’s changes while keeping unrelated edits.
+
+## Install
+
+Hobo runs on Windows, macOS and Linux (glibc) on x64 and ARM64. The installers select the right archive and verify its SHA-256 checksum. Run `hobo --version` after installation to check the result. You can also download a binary from [GitHub Releases](https://github.com/hobo-rs/hobo/releases/latest).
+
+### macOS and Linux
 
 ```sh
-rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-cargo xtask build --release
-cargo test --workspace --locked
+curl -fsSL https://github.com/hobo-rs/hobo/releases/latest/download/install.sh | sh
 ```
 
-`cargo xtask build` builds both static Linux helpers with rust-lld and embeds them in the native CLI. Add `--release` for an optimized controller. A plain `cargo build` is for development only and omits the remote deployment helpers. Linux local setup links the same Rust implementation directly.
+The installer puts `hobo` in `~/.local/bin`. If that directory is missing from `PATH`, follow the printed instructions.
 
-On Linux, run `cargo build --locked --bin hobo-target` and `bash tests/target.sh` for disposable account tests (requires jq, Git, OpenSSH and GnuPG). The loopback SSH suite runs only in Linux CI. Run `cargo xtask install-test target/release/hobo` (append `.exe` on Windows) to test the installer offline without changing PATH. The root installers are templates. Release packaging pins each copy to its exact tag. Until a release is published, build from source.
+### Windows PowerShell
 
-## First deployment
+```powershell
+irm https://github.com/hobo-rs/hobo/releases/latest/download/install.ps1 | iex
+```
 
-Use a trusted SSH alias with a verified host key and working non-interactive authentication. The controller needs Git and OpenSSH. Linux x64 and ARM64 targets need Git, Bash, awk, standard GNU coreutils and, for signing, GnuPG. No remote Hobo install is required. For planning, applying and restoring, the controller sends the matching helper over the authenticated SSH connection. A private temporary directory under the target home must allow execution. The bootstrap checks SHA-256 before running the helper and removes it on exit. Even a preview transfers the helper, but writes no managed configuration.
+The installer adds `%LOCALAPPDATA%\Hobo\bin` to your user `PATH`. Open a new terminal to pick up the change.
+
+## Set up your first server
+
+Run these commands **on your computer**. Replace `dev` with a trusted SSH alias whose host key you have verified. Check that `ssh dev` works without a password prompt.
+
+- **Local computer** — Git with global `user.name` and `user.email`, plus OpenSSH. If you set `user.signingkey`, use the full OpenPGP fingerprint and install GnuPG.
+- **Remote server** — Linux x64 or ARM64 with Bash, Git, awk and GNU coreutils. Signing also requires GnuPG. Hobo runs a temporary helper under your remote home directory, so it must allow execution.
+
+### 1. Collect your settings and preview changes
+
+If you want to [share a local proxy](#share-a-local-proxy), replace `hobo add dev` below with `hobo add dev --proxy 17897`. Choose a free port on the server.
 
 ```sh
 hobo collect
-hobo add dev --proxy 17897
-hobo doctor dev
+hobo add dev
 hobo diff dev
-hobo deploy dev --apply --accept-signing
-hobo sync --all
-hobo restore dev
 ```
 
-The profile under `~/.hobo` (override with `HOBO_HOME`) contains public identity data and machine aliases. Keep it private. Collection reads global Git identity, the public signing key and an optional SSH public key. Use `collect --ssh-public FILE.pub` to override the default Ed25519 public key. Use `add --login-key` to include that key in deployments. Review the fingerprint before adding `--authorize`. Removal of previously managed login access requires `--alternate-login` after checking another route.
+`collect` reads your Git settings and public keys. `add` checks the SSH connection and registers the server locally. Review the files and key fingerprints in the preview.
 
-Target writes require `--apply`. Interactive sessions show the plan and ask separately before changing login or signing access. Automation requires `--accept-signing` for signing changes and `--authorize` for login changes. Run the same command without these options first to preview. `clean` removes managed blocks, `restore` also removes an empty authorized_keys file originally created by Hobo. Both preserve unrelated manual edits and stop on conflicts. `remove` cleans before deleting the local registration. `export dev -o bundle.json` creates a public-only bundle for `hobo setup bundle.json` on Linux. Use `--json` for scripts.
-
-The proxy option writes Bash HTTP proxy settings pointing at the selected loopback port. Start a separate supervisor only on machines with a free port. Do not forward credentials to an untrusted host.
-
-## Proxy and session access
-
-Cleanup pauses synchronization until an explicit `deploy --apply`. A failed `remove --apply` leaves a pending entry in `status`. Retry removal when online. Never assume a pending entry has revoked access. Stop any supervisor before cleanup.
-
-Before deployment, Hobo checks unmanaged keys in `.gitconfig` and looks for SSH_AUTH_SOCK and GNUPGHOME assignments in common Bash and Zsh startup files. The scan is static. Includes, computed expressions and system-wide files may need manual review. A conflicting preview shows names and locations without printing values. Fix the source first, or explicitly keep both settings in the prompt (`--accept-conflicts` in automation). Overlapping lines remain untouched and can still affect the session.
-
-When rotating a managed login key, deploy the replacement with `--apply --authorize`. Both keys remain usable. Verify a separate connection using the new key, preview retirement with `deploy dev --alternate-login`, then repeat with `--apply --authorize`. Previously installed or restricted keys outside the managed block remain untouched.
-
-`hobo proxy` and `collect` list unauthenticated loopback proxies from environment variables and Windows Internet Settings. Local ports stay on the controller. `hobo proxy --check` and `hobo daemon dev --auto` verify the selected candidate with an HTTPS HEAD request to github.com. Multiple candidates require selection or an explicit port. HTTP CONNECT is the default. Use `add dev --proxy 17897 --proxy-kind socks5` for SOCKS5 with proxy-side DNS or `--proxy-kind https` for a TLS proxy with a locally trusted certificate for 127.0.0.1. All remote HTTPS connectivity checks require curl. Applications must support the selected scheme.
+### 2. Apply and verify
 
 ```sh
-hobo daemon dev --local-port 7897
-# In a second terminal, only for a trusted destination
-hobo connect dev
+hobo deploy dev --apply
+hobo diff dev
 ```
 
-The foreground supervisor accepts multiple aliases and retries SSH independently, even after closing interactive shells. Ctrl+C stops it. Use a dedicated SSH alias without existing forwarding rules, with GatewayPorts disabled on the server. The remote guard checks Linux /proc/net and closes the session if a listener is not loopback-only or belongs to another UID.
+Approve signing if prompted. A second preview should show **No changes**. Run `hobo status --live` to check all registered servers.
+
+### 3. Connect and sign
+
+Run `hobo connect dev` to choose what to forward. If you configured both SSH and GPG keys, you can request both directly.
 
 ```sh
+hobo connect dev --agent --gpg
+```
+
+Git can now authenticate over SSH and sign commits and tags through your computer. On Windows, install Git for Windows for forwarding. On macOS and Linux, load your SSH key into your agent first.
+
+> [!IMPORTANT]
+> A remote process can request authentication or signatures while forwarding is active. Only forward to trusted servers. Use `hobo connect dev --no-forward` for a plain shell.
+
+To test signing, run `hobo test dev` locally. With your approval, Hobo creates a temporary repository on the server, signs and verifies a commit and a tag, then removes the repository. It never pushes the test commit.
+
+## Share a local proxy
+
+Deployment sets the proxy environment variables in the server’s `~/.bashrc`. Start the tunnel on your computer before using those settings in a new Bash session.
+
+For a server registered with `--proxy 17897`, this example connects **remote `127.0.0.1:17897`** to **local `127.0.0.1:7897`**. Replace `7897` with your proxy’s HTTP port, such as the mixed port in Clash.
+
+```sh
+hobo proxy --check
 hobo service start dev --local-port 7897
 hobo doctor dev --check-proxy
-hobo service stop dev
-hobo service install dev --local-port 7897  # preview, then repeat with --apply
-hobo service uninstall dev                 # preview, then repeat with --apply
 ```
 
-`service start` runs independently until stopped. Check actual HTTPS connectivity to github.com with `doctor --check-proxy`. Optional login startup uses the default profile, a stable executable location, and a Windows Startup shortcut, Linux user systemd unit, or macOS LaunchAgent. Registration takes effect at the next login. Stop and unregister before moving the executable. `remove --apply` stops supervision and unregisters an unchanged Hobo login entry on this controller, even when the target is offline. A modified entry is preserved and removal stays pending. Startup never enables agent forwarding.
+The background service keeps the tunnel running after you close the terminal and reconnects when the network returns. Keep your computer and proxy online. The last command uses `curl` on the server to check HTTPS access to GitHub.
 
-The session menu defaults to a shell without forwarding. Use `--no-forward`, `--agent`, `--gpg` or `--agent --gpg` to skip the menu. The destination can request authentication or signatures during the session. Use only trusted targets and optionally limit the session with `--ttl 3600`. The GPG option discovers the restricted extra socket with gpgconf or accepts its explicit Unix path.
+Stop the tunnel with `hobo service stop dev`. For automatic startup at login, preview `hobo service install dev --local-port 7897` and repeat with `--apply`.
 
-On Windows, run directly in PowerShell. With forwarding selected, Hobo uses Git for Windows in Program Files or the local Programs directory. For SSH it starts a temporary agent, loads the key matching the profile's public key from `.ssh` or `.ssh/hobo`, checks its fingerprint and stops the agent on session exit. On Unix, load the needed keys into your existing SSH agent. Pass `--ssh PATH` to manage the SSH binary and agent yourself.
+## Sync between computers
 
-### Check a trusted target
+Create a dedicated **private** GitHub repository and replace `owner/hobo-vault` with its name. Hobo encrypts your profile locally. The default profile contains settings, public keys and registered machines. Private key backups require explicit opt-in.
 
-```sh
-hobo doctor dev --check-proxy --check-agents
-hobo test dev
-```
+| Where | Command |
+| --- | --- |
+| First computer, once | `hobo init gh:owner/hobo-vault --create` |
+| Another trusted computer, once | `hobo init gh:owner/hobo-vault` |
+| Computer with updated settings | `hobo collect` then `hobo push` |
+| Computer receiving updates | `hobo pull` |
 
-Plain `doctor` does not forward agents. `--check-agents` grants a fresh, short-lived session. It checks for the expected public key with ssh-add and asks the restricted GPG agent to respond without signing. Agent availability alone cannot establish whether signing is unlocked.
+Enter the GitHub token and vault password when prompted. Limit the token to that repository with **Contents** read and write access for uploads. Keep a separate recovery copy. A lost vault password cannot be reset.
 
-`test` needs both profile keys and a deployed signing configuration. After approval it opens its own forwarding session, creates a temporary repository without hooks, makes an empty commit and annotated tag without forcing signatures, and verifies both against the configured GPG fingerprint. Unlock the local key if prompted. A valid signature can coexist with unknown owner trust in the temporary keyring. Hobo leaves your trust settings unchanged. The repository is removed on exit. No push occurs.
+## Update or restore servers
 
-Select the GitHub check or add `--github` to authenticate to github.com from the target. This requires a previously verified host key and uses the selected agent identity. For unattended use, `hobo test dev --approve --json` explicitly authorizes forwarding and test signatures. Add `--github` only when that external authentication is intended.
+`push` and `pull` sync your local profile between computers. To change servers, preview one of the following commands and repeat it with `--apply` after review.
 
-`status` reports local supervision and whether Hobo is holding SSH or GPG forwarding sessions. It cannot infer whether a key is unlocked. `status --live` also checks the target, remote TCP listeners and pending changes. Only `doctor dev --check-proxy` tests an HTTPS request. Use `--verbose` for expanded machine and sync results.
+| Command | What it does |
+| --- | --- |
+| `hobo sync --all` | Update all active servers from the local profile. |
+| `hobo clean dev` | Remove Hobo-managed entries and files. |
+| `hobo restore dev` | Restore the original state of managed settings. |
+| `hobo remove dev` | Clean up the server and forget its registration. |
 
-## Controller sync
+Close forwarded sessions and stop the proxy service before cleanup. If removal is pending because the server is offline, retry when it is reachable. Access may still be active. After `clean` or `restore`, run `hobo deploy dev --apply` to resume syncing.
 
-`hobo add dev --share-route` records only the resolved direct SSH hostname, user and port for this alias. On a second controller, review the destination before approving a new local SSH entry. Hobo skips conflicting rules, custom commands and jump hosts. Configure those locally. Verify host fingerprints independently before first use. No SSH config file, key paths, agent settings or executable SSH directives travel in this route.
+Run `hobo --help` to explore commands or `hobo <command> --help` for details.
 
-Run `hobo init` without a source for guided setup. Arrow keys choose among local keys and password storage options. Approvals default to Cancel. Use `--plain` for numbered choices, `--no-motion` for static progress and `--json` for noninteractive output.
+## License
 
-By default, `add`, `doctor` and `diff` summarize the target, highlight problems and suggest the next command when possible. A preview marks files with `+` for additions, `~` for edits and `-` for removals. Use `--verbose` for the full diagnostic fields and stage timings, or `--no-progress` to hide waiting indicators.
-
-Use a dedicated private GitHub repository. Run `hobo init gh:owner/repo --create` once, then `hobo init gh:owner/repo` on another trusted controller. Use `hobo push` and `hobo pull` explicitly. For offline use, replace the repository with `file:/absolute/path/identity.age` (Windows example `file:C:\Private\identity.age`). Select a fresh path in a private directory.
-
-- The CLI prompts for the GitHub token at runtime. Limit it to Contents access for the selected repository. The master password is independent. Select system credential storage only on trusted devices. Process-only and always-ask retain nothing after exit. `hobo lock` forgets saved credentials; it cannot retract restored keys.
-- The default payload is the profile. Only include your own backup files explicitly with `init ... --create` or `push` and `--ssh-backup FILE` or `--gpg-backup FILE`. Existing backups are carried forward unless rotating. Hobo checks the OpenSSH public component and the primary fingerprint of a single armored GPG secret key against the profile. Hardware-backed secrets may be non-exportable.
-- On another trusted controller, `init` or `pull` offers separate approvals for restoring a key under `~/.ssh/hobo`, verifying it with ssh-keygen and adding it to the agent, importing into GnuPG, and applying global Git fields. Review fingerprints before approval. These operations are independent. Cancelling a later step leaves already approved changes in place. Existing SSH keys are never replaced. Use a private home directory and check inherited permissions on Windows. Use `recover NEW_DIRECTORY` for separate offline recovery. Protect that directory. A compromised authorized controller can use the same credentials.
-- `passwd` re-encrypts the latest snapshot. Old ciphertext remains decryptable with the old password in Git history. Keep independent recovery copies. Do not rely on this development build as your only backup.
-
-## Maintainer release checklist
-
-1. Protect main, release tags, workflows and repository variables. Set `HOBO_RELEASE_PUBLIC_KEY` to the armored **public** OpenPGP key and `HOBO_RELEASE_FINGERPRINT` to the full fingerprint of the actual signer (including a signing subkey if used). Keep signing keys offline from Actions.
-2. Check the candidate workflow and ensure the working tree is clean. The workspace version and lockfile must agree. Review `bumpp.toml` before running `cargo bumpp`. It creates and pushes signed version commits and annotated tags. Only do this when intending to publish.
-3. Tag builds verify the signed tag, commit, main ancestry and workspace version. After CI, six native builds and offline installer tests, the workflow attests and verifies all nine assets. Only the final job can upload and publish. An existing draft is resumed only on matching content. A public release is never overwritten.
-4. The publisher uses the draft ID returned by GitHub. It retries release reads up to four times while GitHub catches up. If publication fails, preserve the tag and check for duplicate drafts, mismatched commits or conflicting assets. Once resolved, use **Re-run failed jobs** to reuse the verified artifacts. A rebuilt binary may differ, in which case use a new version. Windows Authenticode and macOS notarization are outside this workflow.
+[MIT](LICENSE)
