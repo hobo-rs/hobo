@@ -34,7 +34,7 @@ pub fn write(p: &Path, data: &[u8]) -> Result<()> {
 pub fn save(p: &Path, data: &impl serde::Serialize) -> Result<()> {
     write(p, &serde_json::to_vec_pretty(data)?)
 }
-fn git(key: &str) -> Option<String> {
+pub(crate) fn git(key: &str) -> Option<String> {
     let o = Command::new("git")
         .args(["config", "--global", "--get", key])
         .output()

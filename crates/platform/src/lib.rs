@@ -1,4 +1,5 @@
 //! Boundaries for OS and network operations.
+pub mod controller;
 pub mod local;
 pub mod proxy;
 pub mod target;

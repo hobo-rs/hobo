@@ -2,7 +2,7 @@ use super::{profile, profile_file};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use hobo_platform::{
-    local,
+    controller, local,
     vault::{self, Snapshot, Store},
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,10 @@ pub enum IdentityCmd {
         source: String,
         #[arg(long)]
         create: bool,
+        #[arg(long, requires = "create")]
+        ssh_backup: Option<PathBuf>,
+        #[arg(long, requires = "create")]
+        gpg_backup: Option<PathBuf>,
     },
     /// Encrypt and upload this controller profile; preserve previous backups by default
     Push {
@@ -37,7 +41,7 @@ pub enum IdentityCmd {
     /// Restore explicitly backed-up files into a new private directory
     Recover { directory: PathBuf },
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
 struct Link {
     source: String,
     revision: String,
@@ -68,14 +72,81 @@ fn confirm(msg: &str) -> Result<()> {
     );
     Ok(())
 }
+fn approve(msg: &str) -> Result<bool> {
+    Ok(question(&format!("{msg} [y/N]"))?.eq_ignore_ascii_case("y"))
+}
+fn describe(data: &Snapshot) -> Result<()> {
+    let id = &data.profile.identity;
+    eprintln!(
+        "Git {} <{}> · {} machines",
+        id.name,
+        id.email,
+        data.profile.machines.len()
+    );
+    if let Some(fp) = controller::fingerprint(id)? {
+        eprintln!("SSH {fp} · private backup {}", data.ssh_backup.is_some());
+    }
+    if let Some(key) = &id.signing {
+        eprintln!(
+            "GPG {} · private backup {}",
+            key.fingerprint,
+            data.gpg_backup.is_some()
+        );
+    }
+    for (alias, m) in &data.profile.machines {
+        eprintln!(
+            "  {alias} → {}  login key {}  proxy {:?}",
+            m.host, m.authorize, m.proxy
+        )
+    }
+    Ok(())
+}
+fn apply_controller(data: &Snapshot) -> Result<()> {
+    let id = &data.profile.identity;
+    if data.ssh_backup.is_some()
+        && approve("Restore the selected SSH key beside existing keys in ~/.ssh/hobo?")?
+    {
+        let root = local::home()?.join(".ssh").join("hobo");
+        let path = controller::install_ssh(data, &root)?;
+        eprintln!("SSH identity saved in {}", path.display());
+        if approve("Unlock this key and add it to the local SSH agent now?")? {
+            controller::load_ssh(&path, id)?;
+        }
+    }
+    if data.gpg_backup.is_some()
+        && approve("Import the matching secret key into the local GPG keyring?")?
+    {
+        controller::import_gpg(data)?;
+    }
+    let changes = controller::git_changes(id);
+    if !changes.is_empty() {
+        for (k, before, after) in &changes {
+            eprintln!("  {k}  {before:?} → {after:?}");
+        }
+        if approve("Apply these global Git settings on this controller?")? {
+            for (key, old, value) in changes {
+                controller::set_git(key, &old, &value)?;
+            }
+        }
+    }
+    Ok(())
+}
 fn secret(prompt: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
 }
 fn create_pass() -> Result<Zeroizing<String>> {
-    let p = secret("New vault password: ")?;
-    ensure!(p.chars().count() >= 12, "use at least 12 characters");
-    ensure!(p == secret("Repeat password: ")?, "passwords did not match");
-    Ok(p)
+    loop {
+        let p = secret("New vault password (blank cancels): ")?;
+        ensure!(!p.is_empty(), "cancelled");
+        if p.chars().count() < 12 {
+            eprintln!("Use at least 12 characters.");
+            continue;
+        }
+        if p == secret("Repeat password: ")? {
+            return Ok(p);
+        }
+        eprintln!("Passwords did not match. Try again.");
+    }
 }
 fn credential(source: &str) -> Result<keyring::Entry> {
     Ok(keyring::Entry::new(
@@ -135,6 +206,7 @@ fn checked_write(
     data: &Snapshot,
     pass: &str,
 ) -> Result<String> {
+    controller::validate(data)?;
     let bytes = data.seal(pass)?;
     let check = Snapshot::open(&bytes, pass)?;
     ensure!(
@@ -159,6 +231,7 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
     } else {
         local::read(&file).context("initialize a vault first")?
     };
+    let original = link.clone();
     if matches!(cmd, Lock) {
         forget(&mut link)?;
         local::save(&file, &link)?;
@@ -175,7 +248,13 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
     };
     let store = Store::new(&link.source, token)?;
     let remote = store.read()?;
-    if matches!(cmd, Init { create: true, .. }) {
+    if let Init {
+        create: true,
+        ssh_backup,
+        gpg_backup,
+        ..
+    } = &cmd
+    {
         ensure!(remote.is_none(), "vault already exists; omit --create");
         let p = if profile_file()?.exists() {
             profile()?
@@ -186,15 +265,20 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
                 machines: Default::default(),
             }
         };
-        eprintln!(
-            "Git {} <{}> · {} machines · no private key files",
-            p.identity.name,
-            p.identity.email,
-            p.machines.len()
-        );
+        let mut data = Snapshot::new(p);
+        if ssh_backup.is_some() || gpg_backup.is_some() {
+            confirm("Include the explicitly selected private files in this encrypted vault?")?;
+        }
+        if let Some(path) = ssh_backup {
+            data.attach(path, false)?
+        }
+        if let Some(path) = gpg_backup {
+            data.attach(path, true)?
+        }
+        describe(&data)?;
+        eprintln!("Keep a separate recovery copy. A lost password cannot be reset.");
         confirm("Create encrypted vault?")?;
         let pass = create_pass()?;
-        let data = Snapshot::new(p);
         link.revision = checked_write(&store, None, &data, &pass)?;
         link.baseline = vault::fingerprint(&data.profile)?;
         local::save(&profile_file()?, &data.profile)?;
@@ -209,6 +293,7 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
             )
         }
         let (mut data, mut pass) = open(&mut link, &bytes)?;
+        controller::validate(&data)?;
         match cmd {
             Recover { directory } => {
                 confirm("Extract private backup files to a new directory on this controller?")?;
@@ -217,6 +302,8 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
             }
             Init { .. } | Pull => {
                 let baseline = vault::fingerprint(&data.profile)?;
+                describe(&data)?;
+                let mut changed = true;
                 if profile_file()?.exists() {
                     let local = profile()?;
                     let current = vault::fingerprint(&local)?;
@@ -226,15 +313,9 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
                             "unsynced local changes; preserve the candidate before pulling"
                         );
                         eprintln!(
-                            "Incoming Git {} <{}> · {} machines · signer {:?}",
-                            data.profile.identity.name,
-                            data.profile.identity.email,
-                            data.profile.machines.len(),
-                            data.profile
-                                .identity
-                                .signing
-                                .as_ref()
-                                .map(|s| &s.fingerprint)
+                            "Current SSH {:?} · current GPG {:?}",
+                            controller::fingerprint(&local.identity)?,
+                            local.identity.signing.as_ref().map(|s| &s.fingerprint)
                         );
                         if local.identity.ssh_public != data.profile.identity.ssh_public {
                             eprintln!(
@@ -242,9 +323,21 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
                             )
                         }
                         confirm("Replace the local Hobo profile?")?;
+                    } else {
+                        changed = false;
                     }
+                } else {
+                    confirm("Use this profile on this controller?")?;
                 }
-                local::save(&profile_file()?, &data.profile)?;
+                if changed
+                    || rev != link.revision
+                    || matches!(cmd, Pull) && approve("Review local key and Git settings again?")?
+                {
+                    apply_controller(&data)?;
+                }
+                if changed {
+                    local::save(&profile_file()?, &data.profile)?;
+                }
                 link.revision = rev;
                 link.baseline = baseline;
             }
@@ -280,6 +373,8 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
                 if let Some(path) = gpg_backup {
                     data.attach(&path, true)?
                 }
+                describe(&data)?;
+                confirm("Publish this encrypted snapshot?")?;
                 link.revision = checked_write(&store, Some(&rev), &data, &pass)?;
                 link.baseline = vault::fingerprint(&data.profile)?;
             }
@@ -293,6 +388,8 @@ pub fn run(cmd: IdentityCmd, interactive: bool) -> Result<Value> {
         }
         choose(&mut link, &pass)?;
     }
-    local::save(&file, &link)?;
+    if original != link {
+        local::save(&file, &link)?;
+    }
     Ok(json!({"vault":link.source,"revision":link.revision,"storage":link.preference}))
 }

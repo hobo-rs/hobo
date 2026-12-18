@@ -194,7 +194,12 @@ impl Store {
                 }
                 let file: Value = response.error_for_status()?.json()?;
                 ensure!(
-                    file["type"] == "file" && file["encoding"] == "base64",
+                    file["type"] == "file"
+                        && file["encoding"] == "base64"
+                        && file["path"] == "identity.age"
+                        && file["size"]
+                            .as_u64()
+                            .is_some_and(|size| size <= LIMIT as u64),
                     "expected regular identity.age file"
                 );
                 let sha = file["sha"]
