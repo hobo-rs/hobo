@@ -8,13 +8,20 @@ use std::{
 };
 
 pub fn ssh(host: &str) -> Result<Command> {
+    ssh_with(host, None, false)
+}
+pub fn ssh_with(host: &str, bin: Option<&std::path::Path>, agent: bool) -> Result<Command> {
     ensure!(valid_host(host), "invalid SSH destination");
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(bin.unwrap_or_else(|| std::path::Path::new("ssh")));
     cmd.args([
         "-o",
         "PermitLocalCommand=no",
         "-o",
-        "ForwardAgent=no",
+        if agent {
+            "ForwardAgent=yes"
+        } else {
+            "ForwardAgent=no"
+        },
         "-o",
         "ControlMaster=no",
         "-o",

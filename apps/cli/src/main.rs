@@ -2,7 +2,7 @@ mod identity;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use hobo_core::{Deployment, Machine, Profile, slug, valid_host};
-use hobo_platform::{local, target};
+use hobo_platform::{local, target, tunnels};
 use serde_json::{Value, json};
 use std::{
     io::{IsTerminal, Write},
@@ -41,6 +41,23 @@ struct Changes {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Open an interactive SSH session; forwarding is opt-in
+    Connect {
+        name: String,
+        #[arg(long)]
+        agent: bool,
+        #[arg(long)]
+        gpg: Option<String>,
+        #[arg(long)]
+        ssh: Option<PathBuf>,
+    },
+    /// Supervise selected proxy tunnels until interrupted
+    Daemon {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        local_port: u16,
+    },
     #[command(flatten)]
     Identity(identity::IdentityCmd),
     /// Collect Git settings and public keys into a local profile
@@ -173,6 +190,47 @@ fn export(p: &Profile, name: &str, path: &Path) -> Result<Value> {
 fn execute(action: Action, interactive: bool) -> Result<Value> {
     use Action::*;
     match action {
+        Connect {
+            name,
+            agent,
+            gpg,
+            ssh,
+        } => {
+            ensure!(interactive, "connect requires an interactive terminal");
+            let p = profile()?;
+            let machine = lookup(&p, &name)?;
+            if agent || gpg.is_some() {
+                eprintln!(
+                    "!  {} can request authentication or signing during this session.",
+                    machine.host
+                );
+            }
+            tunnels::connect(machine, agent, gpg, ssh)?;
+            Ok(json!({"closed":name}))
+        }
+        Daemon { names, local_port } => {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            let running = Arc::new(AtomicBool::new(true));
+            let signal = running.clone();
+            ctrlc::set_handler(move || signal.store(false, Ordering::Relaxed))?;
+            let p = profile()?;
+            let mut tasks = names
+                .iter()
+                .map(|name| tunnels::Tunnel::new(name, lookup(&p, name)?, local_port))
+                .collect::<Result<Vec<_>>>()?;
+            while running.load(Ordering::Relaxed) {
+                for t in &mut tasks {
+                    if let Some(event) = t.tick()? {
+                        eprintln!("{}  {event}", t.alias)
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+            Ok(json!({"stopped":names}))
+        }
         Identity(cmd) => identity::run(cmd, interactive),
         Collect { ssh_public } => {
             let file = profile_file()?;
@@ -262,6 +320,12 @@ fn execute(action: Action, interactive: bool) -> Result<Value> {
                 _ => unreachable!(),
             };
             let mut p = profile()?;
+            if flags.apply {
+                ensure!(
+                    !tunnels::active(&name)?,
+                    "stop the proxy daemon before cleanup"
+                )
+            }
             let mut report = apply(Some(&lookup(&p, &name)?.host), op, None, &flags)?;
             if forget && flags.apply {
                 p.machines.remove(&name);
@@ -270,7 +334,13 @@ fn execute(action: Action, interactive: bool) -> Result<Value> {
             }
             Ok(report)
         }
-        Status => Ok(json!({"machines":profile()?.machines})),
+        Status => {
+            let mut rows = vec![];
+            for (alias, m) in profile()?.machines {
+                rows.push(json!({"alias":alias,"host":m.host,"proxy":m.proxy,"supervised":tunnels::active(&alias)?}));
+            }
+            Ok(json!({"machines":rows}))
+        }
         Doctor { name } => {
             let p = profile()?;
             let m = lookup(&p, &name)?;

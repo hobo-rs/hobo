@@ -24,7 +24,19 @@ The profile under `~/.hobo` (override with `HOBO_HOME`) contains public identity
 
 Target writes require `--apply`. Signing key changes require `--accept-signing`. Run the same command without these options first to preview. `clean` removes managed blocks, `restore` also removes an empty authorized_keys file originally created by Hobo. Both preserve unrelated manual edits and stop on conflicts. `remove` cleans before deleting the local registration. `export dev -o bundle.json` creates a public-only bundle for `hobo setup bundle.json` on Linux. Use `--json` for scripts.
 
-The proxy option writes Bash HTTP proxy settings pointing at the selected loopback port. Provide the actual tunnel separately. Signing uses the account's GPG agent or a forwarded agent. Do not forward credentials to an untrusted host.
+The proxy option writes Bash HTTP proxy settings pointing at the selected loopback port. Start a separate supervisor only on machines with a free port. Do not forward credentials to an untrusted host.
+
+## Proxy and session access
+
+```sh
+hobo daemon dev --local-port 7897
+# In a second terminal, only for a trusted destination
+hobo connect dev --agent --gpg "$(gpgconf --list-dirs agent-extra-socket)"
+```
+
+The foreground supervisor accepts multiple aliases and retries SSH independently, even after closing interactive shells. Keep the supervisor running under your OS process manager. Ctrl+C stops it. A supervised process is not evidence of proxy health. Check the remote port with `doctor` and test a real HTTPS request separately. Use a dedicated SSH host without existing forwarding rules, with GatewayPorts disabled on the server.
+
+Agent forwarding is session-only and opt-in. An authorized destination can request operations from your agents while connected. Load only the keys needed. On Windows use Git Bash with its SSH agent and pass `--ssh "C:/Program Files/Git/usr/bin/ssh.exe"` to connect when using Git's GnuPG extra socket.
 
 ## Controller sync
 
