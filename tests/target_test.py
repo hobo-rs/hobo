@@ -8,6 +8,8 @@ import json
 
 if "adapter" not in globals():
     adapter = Path("crates/platform/src/target.py").read_text()
+if "session" not in globals():
+    session = Path("crates/platform/src/session.sh").read_text()
 
 
 class AccountTest(unittest.TestCase):
@@ -88,6 +90,30 @@ class AccountTest(unittest.TestCase):
         for cmd, ref in [("verify-commit","HEAD"),("verify-tag","test")]:
             self.run_tool("git",cmd,ref)
         self.assertIn(fp, self.run_tool("git","log","-1","--format=%GF"))
+
+        # Stand in for SSH's Unix socket relay using the disposable agent only.
+        # The session must sign via its extra socket with an empty GNUPGHOME.
+        extra = self.run_tool("gpgconf", "--list-dirs", "agent-extra-socket").strip()
+        directory = self.home / "session"
+        directory.mkdir(mode=0o700)
+        (directory / "forward").symlink_to(extra)
+        shell = self.home / "shell"
+        shell.write_text("""#!/bin/bash
+set -eu
+test "$GNUPGHOME" = "$HOME/session/gnupg"
+git commit --allow-empty -qm forwarded
+git tag -m forwarded forwarded
+git verify-commit HEAD
+git verify-tag forwarded
+test ! -d "$GNUPGHOME/private-keys-v1.d"
+""")
+        shell.chmod(0o700)
+        out = subprocess.run(["bash", "-c", session, "hobo", directory],
+                             env={**self.env, "SHELL": str(shell)}, cwd=self.home,
+                             text=True, capture_output=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(directory.exists())
+        self.assertEqual(fp, self.run_tool("git","log","-1","--format=%GF").strip())
 
     def test_symlink(self):
         (self.home/".bashrc").symlink_to("/dev/null")
