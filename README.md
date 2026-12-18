@@ -6,6 +6,8 @@ Portable development identity for SSH-accessible Linux machines. **Early develop
 
 Build with stable Rust and `cargo build --locked`. Run `cargo test --workspace --locked` and, on Linux, `python3 tests/target_test.py`. The latter generates disposable keys in temporary home directories.
 
+Run `python3 tests/install_test.py target/debug/hobo` (Windows uses `python` and `hobo.exe`) to test the candidate installer without contacting GitHub or changing PATH. The root installers are templates. Release packaging pins each copy to its exact tag. Until a release is published, build from source.
+
 ## First deployment
 
 Use a trusted SSH alias with a verified host key and working non-interactive authentication. The controller needs Git and OpenSSH. The Linux account needs Python 3.9+, Git, Bash and, for signing, GnuPG. No remote Hobo install is required.

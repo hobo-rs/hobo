@@ -12,7 +12,11 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "Manage a portable development identity over SSH")]
+#[command(
+    name = "hobo",
+    version,
+    about = "Manage a portable development identity over SSH"
+)]
 struct Cli {
     #[command(flatten)]
     output: ui::Output,

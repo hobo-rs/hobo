@@ -1,0 +1,145 @@
+#!/bin/sh
+# Release packaging replaces the single version marker.
+hobo_install() (
+    set -eu
+    umask 077
+    export LC_ALL=C
+    tag='@HOBO_TAG@'
+    version=$tag
+    dir=$HOME/.local/bin
+    dry=0 verify=0 down=0 hint=1
+    die() { printf '%s\n' "$*" >&2; exit 1; }
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --version) version=${2:?missing version}; shift;;
+            --dir) dir=${2:?missing directory}; shift;;
+            --dry-run) dry=1;;
+            --no-path) hint=0;;
+            --allow-downgrade) down=1;;
+            --verify) verify=1;;
+            *) die "Unknown option";;
+        esac
+        shift
+    done
+    # Compare canonical SemVer without relying on GNU sort or machine integer sizes.
+    compare() {
+        awk -v a="$1" -v b="$2" '
+        function parse(x,t, i,n){
+            if(x !~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) exit 2
+            sub(/^v/,"",x); sub(/-/,".",x)
+            n=split(x,t,"[.]")
+            for(i=1;i<=n;i++) if(t[i] ~ /^0[0-9]+$/) exit 2
+            return n
+        }
+        function cmp(x,y, xn,yn){
+            xn=x ~ /^[0-9]+$/; yn=y ~ /^[0-9]+$/
+            if(xn!=yn) return xn ? -1 : 1
+            if(xn && length(x)!=length(y)) return length(x)<length(y) ? -1 : 1
+            return "x"x=="x"y ? 0 : ("x"x<"x"y ? -1 : 1)
+        }
+        BEGIN{
+            p=parse(a,l); q=parse(b,r)
+            for(i=1;i<=p && i<=q;i++){d=cmp(l[i],r[i]); if(d){print d;exit}}
+            print p==q ? 0 : (p==3 || (p>q && q>3) ? 1 : -1)
+        }'
+    }
+    case "$version$tag" in *[!a-zA-Z0-9.-]*) die 'Use a versioned Hobo release installer';; esac
+    compare "$version" "$tag" >/dev/null || die 'Invalid release version'
+    [ "$tag" = "$version" ] || die "Use https://github.com/hobo-rs/hobo/releases/download/$version/install.sh"
+    case "$dir" in /*) ;; *) die 'Use an absolute installation directory';; esac
+    arch=$(uname -m)
+    case "$(uname -s)" in
+        Darwin) os=macos; if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then arch=arm64; fi;;
+        Linux) os=linux; getconf GNU_LIBC_VERSION 2>/dev/null | grep -q '^glibc ' || die 'Linux requires glibc';;
+        *) die 'Unsupported OS';;
+    esac
+    case "$arch" in x86_64|amd64|AMD64) cpu=x64;; arm64|aarch64) cpu=arm64;; *) die 'Unsupported CPU';; esac
+    archive=hobo-$os-$cpu.tar.gz
+    base=https://github.com/hobo-rs/hobo/releases/download/$tag
+    binary=$dir/hobo
+    receipt=$dir/.hobo-install
+    printf 'Hobo %s  %s  ->  %s\n' "$tag" "$archive" "$binary" >&2
+    for tool in tar mktemp awk sort; do command -v "$tool" >/dev/null || die "Missing $tool"; done
+    if command -v sha256sum >/dev/null; then hash() { sha256sum < "$1" | awk '{print $1}'; }
+    elif command -v shasum >/dev/null; then hash() { shasum -a 256 < "$1" | awk '{print $1}'; }
+    else die 'Missing SHA-256 tool'; fi
+    if [ "$verify" = 1 ]; then command -v gh >/dev/null || die 'Missing gh for --verify'; fi
+    if command -v curl >/dev/null; then transport=curl
+    elif command -v wget >/dev/null; then transport=wget
+    else die 'Install curl or wget'; fi
+    existing=$(command -v hobo || :)
+    if [ -n "$existing" ] && [ "$existing" != "$binary" ]; then
+        printf 'Another hobo is on PATH at %s\n' "$existing" >&2
+    fi
+    [ ! -L "$binary" ] && [ ! -L "$receipt" ] || die 'Refusing symbolic links'
+    old=''
+    if [ -e "$binary" ] || [ -e "$receipt" ]; then
+        [ -f "$binary" ] && [ -f "$receipt" ] || die 'Unmanaged installation'
+        read -r old digest < "$receipt" || die 'Invalid receipt'
+        [ "$(hash "$binary")" = "$digest" ] || die 'Existing binary was modified'
+        case "$old" in *[!a-zA-Z0-9.-]*) die 'Invalid receipt';; esac
+        order=$(compare "$old" "$tag") || die 'Invalid receipt'
+        [ "$down" = 1 ] || [ "$order" != 1 ] || die 'Downgrade requires --allow-downgrade'
+    fi
+    [ "$dry" = 0 ] || exit 0
+    mkdir -p "$dir"
+    work=$(mktemp -d "$dir/.hobo.XXXXXXXX")
+    rollback=0
+    cleanup() {
+        if [ "$rollback" = 1 ]; then
+            if [ -n "$old" ]; then
+                mv -f "$work/previous" "$binary" && mv -f "$work/receipt" "$receipt" || return 1
+            else rm -f "$binary" "$receipt"; fi
+        fi
+        rm -rf "$work"
+    }
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    download() {
+        if [ "$transport" = curl ]; then
+            curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 "$base/$1" -o "$work/$1"
+        else
+            wget --no-config --https-only --timeout=30 --tries=3 -qO "$work/$1" "$base/$1"
+        fi
+    }
+    download SHA256SUMS
+    download "$archive"
+    expected=$(awk -v n="$archive" '
+        { if(length($1)!=64 || $1 !~ /^[0-9a-f]+$/ || $2 !~ /^[a-zA-Z0-9_.-]+$/ || $0!=$1"  "$2 || seen[$2]++) bad=1 }
+        $2==n {d=$1}
+        END {if(bad||!d) exit 1;print d}
+    ' "$work/SHA256SUMS") || die 'Invalid checksum manifest'
+    [ "$expected" = "$(hash "$work/$archive")" ] || die 'SHA-256 mismatch'
+    if [ "$verify" = 1 ]; then gh attestation verify "$work/$archive" --repo hobo-rs/hobo >&2; fi
+    tar -tzf "$work/$archive" > "$work/names"
+    [ "$(sort "$work/names")" = "$(printf 'LICENSE\nhobo')" ] || die 'Unexpected archive entries'
+    tar -tvzf "$work/$archive" > "$work/list"
+    awk 'substr($0,1,1)!="-"{exit 1} END{if(NR!=2) exit 1}' "$work/list" || die 'Only regular files are allowed'
+    tar -xOzf "$work/$archive" hobo > "$work/hobo"
+    chmod 755 "$work/hobo"
+    check_version() { [ "$("$1" --version)" = "hobo ${tag#v}" ] || die 'Unexpected hobo version'; }
+    check_version "$work/hobo"
+    new=$(hash "$work/hobo")
+    if [ "$old" = "$tag" ]; then
+        [ "$digest" = "$new" ] || die 'Release contents changed'
+        printf 'Already installed\n' >&2
+        exit 0
+    fi
+    printf '%s %s\n' "$tag" "$new" > "$work/new-receipt"
+    if [ -n "$old" ]; then
+        [ "$(hash "$binary")" = "$digest" ] || die 'Concurrent change'
+        cp -p "$binary" "$work/previous"
+        cp -p "$receipt" "$work/receipt"
+    else [ ! -e "$binary" ] && [ ! -L "$binary" ] || die 'Concurrent install'; fi
+    rollback=1
+    mv -f "$work/hobo" "$binary"
+    mv -f "$work/new-receipt" "$receipt"
+    check_version "$binary"
+    rollback=0
+    if [ "$hint" = 1 ] && [ "$(command -v hobo || :)" != "$binary" ]; then
+        quoted=$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")
+        printf "For this shell or your shell profile, use export PATH='%s':\"\$PATH\"\n" "$quoted" >&2
+    fi
+    printf 'Installed Hobo %s\n' "$tag" >&2
+)
+hobo_install "$@"

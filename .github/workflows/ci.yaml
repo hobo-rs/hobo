@@ -46,6 +46,16 @@ jobs:
       - name: Exercise target in temporary homes
         if: runner.os == 'Linux'
         run: python3 tests/target_test.py
+      - name: Exercise the candidate installer offline
+        shell: bash
+        run: |
+          cargo build --bin hobo --locked
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python tests/install_test.py target/debug/hobo.exe
+          else
+            sh -n install.sh
+            python3 tests/install_test.py target/debug/hobo
+          fi
   msrv:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
