@@ -129,8 +129,11 @@ hobo service start demo --local-port "$upstream"
 wait_for available "$reverse"
 if "$bin" --json service start demo --local-port "$upstream"; then exit 1; fi
 hobo doctor demo | jq -e '.loopback_owned'
-script -qefc "'$bin' connect demo --agent --gpg '$extra' --ttl 40" /dev/null </dev/null
-wait_for test ! -e "$(cat "$remote/forwarded-path")"
+# Only this PTY represents an interactive user. Keep CI set for unattended calls.
+env -u CI script -qefc "'$bin' connect demo --agent --gpg '$extra' --ttl 40" /dev/null </dev/null
+test -s "$remote/forwarded-path"
+forwarded=$(cat "$remote/forwarded-path")
+wait_for test ! -e "$forwarded"
 hobo status --live | jq -e '.machines[0]|.configuration=="current" and .tcp and (.ssh_forward|not) and (.gpg_forward|not)'
 available "$reverse"
 test -z "$(find "$remote" \( -name '*.key' -o -name '.hobo-run.*' \) -print -quit)"
