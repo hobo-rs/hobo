@@ -28,6 +28,8 @@ The proxy option writes Bash HTTP proxy settings pointing at the selected loopba
 
 ## Proxy and session access
 
+`hobo proxy` and `collect` list unauthenticated loopback HTTP proxy candidates from environment variables and Windows Internet Settings. Ports stay local. `hobo proxy --check` verifies a single candidate with an HTTPS HEAD request to github.com. `hobo daemon dev --auto` runs the same check before forwarding. Use an explicit port for multiple candidates or restricted networks. The target expects HTTP CONNECT support, including mixed-mode ports.
+
 ```sh
 hobo daemon dev --local-port 7897
 # In a second terminal, only for a trusted destination

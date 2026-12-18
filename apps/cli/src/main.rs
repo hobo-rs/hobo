@@ -3,7 +3,7 @@ mod ui;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use hobo_core::{Deployment, Machine, Profile, slug, valid_host};
-use hobo_platform::{local, target, tunnels};
+use hobo_platform::{local, proxy, target, tunnels};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -45,12 +45,21 @@ enum Action {
         #[arg(long)]
         ssh: Option<PathBuf>,
     },
+    /// List local HTTP proxy ports without saving them
+    Proxy {
+        /// Verify a single candidate via HTTPS to github.com
+        #[arg(long)]
+        check: bool,
+    },
     /// Supervise selected proxy tunnels until interrupted
     Daemon {
         #[arg(required = true)]
         names: Vec<String>,
-        #[arg(long)]
-        local_port: u16,
+        #[arg(long, required_unless_present = "auto")]
+        local_port: Option<u16>,
+        /// Discover and check a local HTTP proxy via HTTPS to github.com
+        #[arg(long, conflicts_with = "local_port")]
+        auto: bool,
     },
     #[command(flatten)]
     Identity(identity::IdentityCmd),
@@ -202,7 +211,20 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
             tunnels::connect(machine, agent, gpg, ssh)?;
             Ok(json!({"closed":name}))
         }
-        Daemon { names, local_port } => {
+        Proxy { check } => {
+            if check {
+                Ok(json!({"verified_http_port":proxy::discover()?}))
+            } else {
+                Ok(json!({"local_http_candidates":proxy::candidates()}))
+            }
+        }
+        Daemon {
+            names, local_port, ..
+        } => {
+            let local_port = match local_port {
+                Some(p) => p,
+                None => proxy::discover()?,
+            };
             use std::sync::{
                 Arc,
                 atomic::{AtomicBool, Ordering},
@@ -243,7 +265,7 @@ fn execute(action: Action, interactive: bool, quiet: bool) -> Result<Value> {
             };
             local::save(&file, &data)?;
             Ok(
-                json!({"profile":file,"ssh":data.identity.ssh_public.is_some(),"signing":data.identity.signing.is_some()}),
+                json!({"profile":file,"ssh":data.identity.ssh_public.is_some(),"signing":data.identity.signing.is_some(),"local_http_candidates":proxy::candidates()}),
             )
         }
         Add {
@@ -376,6 +398,7 @@ fn main() -> std::process::ExitCode {
             Some("Checking managed files")
         }
         Action::Doctor { .. } => Some("Checking target"),
+        Action::Proxy { check: true } => Some("Checking proxy"),
         Action::Diff { .. } => Some("Preparing preview"),
         Action::Collect { .. } => Some("Collecting public settings"),
         _ => None,
