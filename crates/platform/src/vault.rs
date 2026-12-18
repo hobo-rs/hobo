@@ -132,6 +132,15 @@ pub fn fingerprint(p: &Profile) -> Result<String> {
     Ok(hash(&serde_json::to_vec(p)?))
 }
 
+fn with_write_lock(handle: fs::File, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    handle.try_lock().context("vault busy")?;
+    // A duplicated or inherited descriptor can outlive this update. Release the
+    // lock even when checking the revision or replacing the file failed.
+    let result = write();
+    let unlocked = handle.unlock().context("cannot unlock vault");
+    result.and(unlocked)
+}
+
 pub enum Store {
     File(PathBuf),
     GitHub {
@@ -227,19 +236,19 @@ impl Store {
         match self {
             Self::File(path) => {
                 let lock = path.with_extension("age.lock");
-                let mut handle = fs::File::options()
+                let handle = fs::File::options()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(false)
                     .open(lock)?;
-                handle.try_lock().context("vault busy")?;
-                ensure!(
-                    self.read()?.as_ref().map(|v| v.0.as_str()) == expected,
-                    "vault changed; pull first"
-                );
-                handle.flush()?;
-                local::write(path, bytes)?;
+                with_write_lock(handle, || {
+                    ensure!(
+                        self.read()?.as_ref().map(|v| v.0.as_str()) == expected,
+                        "vault changed; pull first"
+                    );
+                    local::write(path, bytes)
+                })?;
                 Ok(hash(bytes))
             }
             Self::GitHub { url, client, token } => {
@@ -424,8 +433,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::File(d.path().join("v.age"));
         let a = s.put(None, b"v1").unwrap();
-        s.put(Some(&a), b"v2").unwrap();
-        assert!(s.put(Some(&a), b"v3").is_err());
+        let b = s.put(Some(&a), b"v2").unwrap();
+        let err = s.put(Some(&a), b"v3").unwrap_err();
+        assert_eq!(err.to_string(), "vault changed; pull first");
         assert_eq!(s.read().unwrap().unwrap().1, b"v2");
+        s.put(Some(&b), b"v4").unwrap();
+    }
+
+    #[test]
+    fn write_lock_lifetime_is_the_update_not_the_last_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.age");
+        let store = Store::File(path.clone());
+        let lock = fs::File::create(path.with_extension("age.lock")).unwrap();
+        let retained = lock.try_clone().unwrap();
+        with_write_lock(lock, || {
+            let err = store.put(None, b"busy").unwrap_err();
+            assert_eq!(err.to_string(), "vault busy");
+            assert!(!path.exists());
+            Ok(())
+        })
+        .unwrap();
+        let revision = store.put(None, b"first").unwrap();
+        let err =
+            with_write_lock(retained.try_clone().unwrap(), || bail!("write failed")).unwrap_err();
+        assert_eq!(err.to_string(), "write failed");
+        store.put(Some(&revision), b"second").unwrap();
+        drop(retained);
     }
 }
