@@ -350,7 +350,28 @@ impl Screen {
                     "Temporary forwarding test failed. {}",
                     field(issue, "error")
                 )),
-                Some(code) if code.starts_with("GPG_") => self.warn(&field(issue, "next")),
+                Some(code) if code.starts_with("GPG_") => {
+                    let stage = match issue["stage"].as_str() {
+                        Some("agent") => "Agent",
+                        Some("public_key") => "Public key",
+                        Some("signing_key") => "Signing key",
+                        _ => "GPG",
+                    };
+                    let reason = match code {
+                        "GPG_CHECK_TIMEOUT" => "timed out",
+                        "GPG_TOOL_UNAVAILABLE" => "tool unavailable",
+                        "GPG_AGENT_REJECTED" => "request rejected",
+                        "GPG_CHECK_FAILED" => "command failed",
+                        "GPG_AGENT_PROTOCOL" => "unexpected reply",
+                        _ => "",
+                    };
+                    let next = field(issue, "next");
+                    if reason.is_empty() {
+                        self.warn(&next);
+                    } else {
+                        self.warn(&format!("{stage} / {reason}. {next}"));
+                    }
+                }
                 Some("MISSING_TOOL") => missing.push(field(issue, "tool")),
                 Some("UNSAFE_LISTENER") => self
                     .warn("Check the listener owner and SSH GatewayPorts before using this port."),

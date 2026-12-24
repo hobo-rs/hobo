@@ -86,6 +86,8 @@ hobo connect dev --agent --gpg
 - 也可以在主力机保持一个 `hobo connect dev --gpg` 会话。会话内始终使用自己的转发。其他终端在没有上述外部 Socket 时可使用唯一的活动会话。有多个候选会话时，需在选定的会话内签名。
 - Hobo 在 `~/.config/hobo/gnupg` 隔离 Git 签名配置，按需重建缺失的 Socket 链接。遇到其他进程占用的位置会停止，不替换现有链接或 Socket。关闭所有转发后，Git 仍可验签，签名需要重新授权。
 
+验签只读取受管公钥库，无需选择转发会话。外部 Socket 残留且系统确认已无对应端点时，Hobo 可以使用唯一的活动授权。Agent 超时或拒绝请求时会停止签名，避免切换到其他控制端。Hobo 只清理自己登记的失效链接，保留外部 Socket。
+
 `hobo doctor dev` 检查普通远程会话的 Git 配置、转发来源、Agent 响应、Socket 映射和密钥指纹。首次签名前映射可能尚未建立。已有转发可用时，下一次 Git 调用会创建映射。默认检查不启动 Agent、不签名，也无法读取特定 IDE 进程或仓库的配置覆盖。`hobo doctor dev --check-agents` 还会单独新建临时转发进行测试。
 
 ## 共享本机代理

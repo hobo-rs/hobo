@@ -1,4 +1,5 @@
 mod choose;
+mod doctor;
 mod identity;
 mod service;
 mod ui;
@@ -358,76 +359,6 @@ fn discover(out: &ui::Output, choices: &[(ProxyKind, u16)]) -> Result<(ProxyKind
     );
     Ok((kind, port))
 }
-fn signing_issues(d: &Value, issues: &mut Vec<Value>) {
-    if !d.is_object() {
-        return;
-    }
-    // No grant is normal outside an authorized session. A broken grant is not.
-    for (key, value, code, next) in [
-        (
-            "wrapper",
-            "outdated",
-            "GPG_WRAPPER_OUTDATED",
-            "Review and deploy the updated Git wrapper",
-        ),
-        (
-            "git_config",
-            "mismatch",
-            "GPG_CONFIG_MISMATCH",
-            "Check the Git signing program, fingerprint and signing defaults",
-        ),
-        (
-            "source",
-            "ambiguous",
-            "GPG_MULTIPLE_SESSIONS",
-            "Keep one GPG session open or sign inside the intended session",
-        ),
-        (
-            "socket",
-            "invalid",
-            "GPG_SOCKET_INVALID",
-            "Inspect the existing dev-gpg.sock",
-        ),
-        (
-            "agent",
-            "failed",
-            "GPG_FORWARD_BROKEN",
-            "Check the controller's extra socket and reconnect the forwarding session",
-        ),
-        (
-            "mapping",
-            "conflict",
-            "GPG_SOCKET_CONFLICT",
-            "Inspect the foreign socket in the isolated GPG home",
-        ),
-        (
-            "mapping",
-            "unsafe",
-            "GPG_SOCKET_UNSAFE",
-            "Check the isolated GPG runtime directory",
-        ),
-        (
-            "public_key",
-            "failed",
-            "GPG_PUBLIC_KEY_MISSING",
-            "Check the deployed signing.gpg and profile fingerprint",
-        ),
-        (
-            "signing_key",
-            "failed",
-            "GPG_SIGNING_KEY_MISSING",
-            "Check the signing key on the forwarding controller",
-        ),
-    ] {
-        if d[key] == value {
-            issues.push(json!({"code":code,"next":next}));
-        }
-    }
-    if d["home"] == "invalid" && d["source"] != "ambiguous" && d["wrapper"] == "current" {
-        issues.push(json!({"code":"GPG_HOME_INVALID","next":"Check the isolated GPG directory, permissions and configuration"}));
-    }
-}
-
 fn execute(action: Action, out: &ui::Output) -> Result<Value> {
     let interactive = out.interactive();
     let quiet = out.quiet;
@@ -807,65 +738,7 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
             name,
             check_proxy,
             check_agents,
-        } => {
-            let p = profile()?;
-            let m = lookup(&p, &name)?;
-            let mut probe = target::doctor(
-                &m.host,
-                m.proxy,
-                check_proxy.then_some(m.proxy_kind),
-                p.identity.signing.as_ref().map(|s| s.fingerprint.as_str()),
-            )?;
-            if !out.json {
-                probe["proxy"] = json!(m.proxy);
-                probe["proxy_kind"] = json!(m.proxy_kind);
-            }
-            probe["supervised"] = json!(tunnels::active(&name)?);
-            let (ssh, gpg) = tunnels::sessions(&name)?;
-            probe["ssh_forward"] = json!(ssh);
-            probe["gpg_forward"] = json!(gpg);
-            if m.proxy.is_none() {
-                probe["tcp"] = Value::Null
-            }
-            probe["target"] = json!(m.host);
-            let mut issues = Vec::new();
-            signing_issues(&probe["signing"], &mut issues);
-            if check_agents {
-                match tunnels::check(&name, m, &p.identity, tunnels::Check::Agents) {
-                    Ok(checks) => {
-                        for (k, code) in [("ssh", "SSH_AGENT_FAILED"), ("gpg", "GPG_AGENT_FAILED")]
-                        {
-                            if checks[k] == "failed" {
-                                issues.push(json!({"code":code}));
-                            }
-                        }
-                        probe["checks"] = checks;
-                    }
-                    Err(e) => {
-                        issues.push(json!({"code":"AGENT_SESSION_FAILED","error":e.to_string()}))
-                    }
-                }
-            }
-            for (tool, value) in probe["tools"].as_object().context("invalid probe")? {
-                if value == false
-                    && (p.identity.signing.is_some() || !matches!(tool.as_str(), "gpg" | "gpgconf"))
-                {
-                    issues.push(json!({"code":"MISSING_TOOL","tool":tool,"next":"Install the missing tool on the target"}));
-                }
-            }
-            if probe["tcp"] == false {
-                issues.push(json!({"code":"NO_LISTENER","next":["hobo","daemon",name,"--auto"]}));
-            } else if probe["loopback_owned"] == false {
-                issues.push(json!({"code":"UNSAFE_LISTENER","next":"Check the owner and GatewayPorts policy"}));
-            } else if probe["https"] == false {
-                issues.push(json!({"code":"PROXY_OFFLINE","next":["hobo","proxy","--check"]}));
-            }
-            if !issues.is_empty() {
-                probe["failed"] = json!(issues.len());
-                probe["issues"] = json!(issues);
-            }
-            Ok(probe)
-        }
+        } => doctor::run(&name, check_proxy, check_agents, out.json),
     }
 }
 

@@ -2,22 +2,32 @@
 # Linux account regression tests, using only disposable homes and keys.
 set -euo pipefail
 bin=$(realpath "${1:-target/debug/hobo-target}")
-session=$(realpath crates/platform/src/session.sh)
 src=$(realpath crates)
 base=$(mktemp -d)
 trap 'rm -rf -- "$base"' EXIT
 trap 'echo "::error::target regression failed on line $LINENO" >&2' ERR
-cat "$src/platform/src/probe.sh" >"$base/doctor"
-sed '/^# HOBO_DIAGNOSE/,$d' "$src/target/src/git-gpg.sh" >>"$base/doctor"
-cat "$src/platform/src/signing.sh" >>"$base/doctor"
+env_script="$src/target/src/gpg-env.sh"
+session="$base/session"
+cat "$env_script" "$src/platform/src/session.sh" "$src/platform/src/interactive.sh" >"$session"
+cat "$src/platform/src/probe.sh" "$env_script" "$src/platform/src/signing.sh" >"$base/doctor"
+hash=$(cat "$env_script" "$src/target/src/git-gpg.sh" | sha256sum)
 doctor(){
-    local hash
-    hash=$(sha256sum < "$src/target/src/git-gpg.sh")
+    local part key
+    local -A fields=()
     env -u GNUPGHOME -u HOBO_GPG_SESSION bash "$base/doctor" probe 0 "$fp" "${hash%% *}" >"$base/result"
-    mapfile -d '' fields <"$base/result"
-    [[ ${#fields[@]} == 25 && ${fields[12]} == true && ${fields[13]} == current &&
-       ${fields[14]} == verified && ${fields[24]} == enabled ]] || { declare -p fields; exit 1; }
-    [[ "${fields[*]:15:7}" == "$1" ]] || { declare -p fields; exit 1; }
+    while IFS= read -r -d '' part; do
+        if [[ $part == *=* ]]; then fields[${part%%=*}]=${part#*=}; fi
+    done <"$base/result"
+    [[ ${fields[wrapper]} == current && ${fields[git_config]} == verified &&
+       ${fields[default_keyboxd]} == enabled ]] || { declare -p fields; exit 1; }
+    local summary=()
+    for key in home source socket agent mapping public_key signing_key; do summary+=("${fields[$key]}"); done
+    [[ "${summary[*]}" == "$1" ]] || { declare -p fields; exit 1; }
+    shift
+    for part in "$@"; do
+        key=${part%%=*}
+        [[ ${fields[$key]} == "${part#*=}" ]] || { declare -p fields; exit 1; }
+    done
 }
 unset GNUPGHOME HOBO_GPG_SESSION GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 export GIT_CONFIG_NOSYSTEM=1
@@ -149,7 +159,14 @@ new_home
 export GNUPGHOME="$HOME/test-keyring"
 mkdir -m700 "$GNUPGHOME"
 : >"$GNUPGHOME/common.conf"
-trap 'gpgconf --kill gpg-agent || :; gpgconf --remove-socketdir 2>/dev/null || :; rm -rf -- "$base"' EXIT
+cleanup_test_home(){
+    # The shared socket may live in /run, outside the disposable HOME.
+    (source "$env_script"; if shared_dir; then remove_mapping; fi) || :
+    gpgconf --kill gpg-agent || :
+    gpgconf --remove-socketdir 2>/dev/null || :
+    rm -rf -- "$base"
+}
+trap cleanup_test_home EXIT
 gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Test <dev@example.org>' ed25519 sign 1d
 fp=$(gpg --with-colons --list-keys | awk -F: '$1=="fpr"{print $10;exit}')
 profile=$(jq --arg fingerprint "$fp" --arg public "$(gpg --armor --export "$fp")" \
@@ -172,12 +189,42 @@ sock=$(socket)
 test "$(readlink "$sock")" = "$HOME/.ssh/dev-gpg.sock"
 doctor "isolated external present verified linked verified verified"
 mv .config/hobo/signing.gpg ring-backup
-doctor "isolated external present verified linked failed skipped"
+doctor "isolated external present verified linked failed skipped" public_key_error=missing
 mv ring-backup .config/hobo/signing.gpg
 mkdir mock
 printf '#!/bin/sh\nexit 1\n' >mock/gpg-connect-agent
 chmod 700 mock/gpg-connect-agent
-PATH="$HOME/mock:$PATH" doctor "isolated external present failed linked verified skipped"
+PATH="$HOME/mock:$PATH" doctor "isolated external present failed linked verified skipped" agent_error=unreachable
+for reason in timeout dependency rejected protocol; do
+    case "$reason" in
+        timeout) action='exit 124' ;;
+        dependency) action='exit 127' ;;
+        rejected) action='echo "ERR 67109115 Forbidden"' ;;
+        protocol) action='echo unexpected' ;;
+    esac
+    printf '#!/bin/sh\n%s\n' "$action" >mock/gpg-connect-agent
+    PATH="$HOME/mock:$PATH" doctor "isolated external present failed linked verified skipped" "agent_error=$reason"
+done
+rm mock/gpg-connect-agent
+printf '#!/bin/sh\nexit 2\n' >mock/gpg
+chmod 700 mock/gpg
+PATH="$HOME/mock:$PATH" doctor "isolated external present verified linked failed skipped" public_key_error=command
+rm mock/gpg
+# Healthy signing must resolve the socket once, without trying to create it.
+export REAL_GPGCONF=$(command -v gpgconf)
+cat >mock/gpgconf <<'SCRIPT'
+#!/bin/bash
+printf '%s\n' "$*" >>"$HOME/conf-calls"
+exec "$REAL_GPGCONF" "$@"
+SCRIPT
+chmod 700 mock/gpgconf
+PATH="$HOME/mock:$PATH" git commit --allow-empty -qm healthy
+test "$(cat conf-calls)" = "--list-dirs agent-socket"
+printf '#!/bin/sh\ntouch "$HOME/probed"\nexit 124\n' >mock/gpg-connect-agent
+chmod 700 mock/gpg-connect-agent
+PATH="$HOME/mock:$PATH" git verify-commit HEAD
+test ! -e probed
+test "$(cat conf-calls)" = "--list-dirs agent-socket"
 unlink "$sock"
 GNUPGHOME="$HOME/.gnupg" git commit --allow-empty -qm ide
 test "$(readlink "$(socket)")" = "$HOME/.ssh/dev-gpg.sock"
@@ -190,12 +237,23 @@ unlink "$sock"
 ln -s "$HOME/foreign" "$sock"
 doctor "isolated external present verified conflict skipped skipped"
 reject git commit --allow-empty -qm conflict
+git verify-commit HEAD
 test "$(readlink "$sock")" = "$HOME/foreign"
 unlink "$sock"
 unlink .ssh/dev-gpg.sock
+dead=$(mktemp -d /tmp/hobo.XXXXXXXXXXXX)
+orphan="$shared/${dead##*/}"
+ln -s "$dead" "$orphan"
+rmdir "$dead"
+foreign="$shared/hobo.0123456789XX"
+ln -s "$HOME/foreign" "$foreign"
 doctor "isolated external missing skipped missing verified skipped"
+test -L "$orphan"
 # Even if a private key is available in the inherited home, don't use it.
 reject git commit --allow-empty -qm disconnected
+test ! -L "$orphan"
+test -L "$foreign"
+unlink "$foreign"
 git verify-commit HEAD
 ln -s "$extra" .ssh/dev-gpg.sock
 git commit --allow-empty -qm test
@@ -212,12 +270,25 @@ set -eu
 test "$GNUPGHOME" = "$HOBO_GPG_SESSION/gnupg"
 git commit --allow-empty -qm forwarded
 env -u GNUPGHOME -u HOBO_GPG_SESSION git commit --allow-empty -qm workbench
+# A live route that times out must not silently redirect signing to another agent.
+ln -s "$HOBO_GPG_SESSION/forward" .ssh/dev-gpg.sock
+if env -u GNUPGHOME -u HOBO_GPG_SESSION PATH="$HOME/mock:$PATH" git commit --allow-empty -qm timeout; then exit 1; fi
+test -e probed
+unlink .ssh/dev-gpg.sock
+# A closed Unix socket remains on disk. The authorized interactive agent
+# remains usable from the IDE without removing the external socket.
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$HOME/.ssh/dev-gpg.sock"
+env -u GNUPGHOME -u HOBO_GPG_SESSION git commit --allow-empty -qm stale
+test -S .ssh/dev-gpg.sock
+unlink .ssh/dev-gpg.sock
 second=$(mktemp -d /tmp/hobo.XXXXXXXXXXXX)
 shared="$HOME/.config/hobo/gnupg"
 ln -s "$HOBO_GPG_SESSION/forward" "$second/forward"
 ln -s "$second" "$shared/${second##*/}"
 if env -u GNUPGHOME -u HOBO_GPG_SESSION git commit --allow-empty -qm ambiguous; then exit 1; fi
 git tag -m forwarded forwarded
+env -u GNUPGHOME -u HOBO_GPG_SESSION git verify-commit HEAD
+env -u GNUPGHOME -u HOBO_GPG_SESSION git verify-tag forwarded
 unlink "$shared/${second##*/}"
 unlink "$second/forward"
 rmdir "$second"
@@ -234,8 +305,10 @@ test "$fp" = "$(git log -1 --format=%GF)"
 test "$(cat .gnupg/common.conf)" = use-keyboxd
 test "$(ls -A .gnupg)" = common.conf
 current
+ln -s "$dead" "$orphan"
 apply restore
 test ! -L "$sock"
+test ! -L "$orphan"
 test ! -e "$shared/common.conf"
 test ! -e "$shared/gpg.conf"
 apply deploy

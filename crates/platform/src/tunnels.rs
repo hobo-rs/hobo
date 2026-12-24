@@ -190,15 +190,13 @@ fn session(
                 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
             "unexpected SSH response"
         );
-        let script = include_str!("session.sh")
-            .replace(
-                "# HOBO_CHECK",
-                if checks.is_some() {
-                    concat!(include_str!("verify.sh"), "\nexit 0\n")
-                } else {
-                    ""
-                },
-            )
+        let action = if checks.is_some() {
+            include_str!("verify.sh")
+        } else {
+            include_str!("interactive.sh")
+        };
+        let script = [crate::gpg::ENV, include_str!("session.sh"), action]
+            .join("\n")
             .replace("\r\n", "\n")
             .replace('\'', "'\\''");
         cmd.args([

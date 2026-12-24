@@ -1,3 +1,4 @@
+use crate::signing::SigningDiagnostic;
 use anyhow::{Context, Result, bail, ensure};
 
 use hobo_core::{Deployment, valid_host};
@@ -59,7 +60,12 @@ fn shell(script: &str) -> String {
 pub fn guard_command(port: u16) -> String {
     format!("{} guard {port}", shell(include_str!("probe.sh")))
 }
-fn diagnostic(bytes: &[u8], port: bool, verify: bool, signing: bool) -> Result<Value> {
+fn diagnostic(
+    bytes: &[u8],
+    port: bool,
+    verify: bool,
+    signing: bool,
+) -> Result<(Value, Option<SigningDiagnostic>)> {
     let mut fields = std::str::from_utf8(bytes)?.split_terminator('\0');
     let mut field = || fields.next().context("incomplete SSH probe");
     let mut data =
@@ -95,36 +101,21 @@ fn diagnostic(bytes: &[u8], port: bool, verify: bool, signing: bool) -> Result<V
         data["tools"]["curl"] = json!(field()?.parse::<bool>()?);
         data["https"] = json!(field()?.parse::<bool>()?);
     }
-    if signing {
+    let signing = if signing {
         data["tools"]["gpg-connect-agent"] = json!(field()?.parse::<bool>()?);
-        let mut result = json!({});
-        for key in [
-            "wrapper",
-            "git_config",
-            "home",
-            "source",
-            "socket",
-            "agent",
-            "mapping",
-            "public_key",
-            "signing_key",
-            "client_version",
-            "agent_version",
-            "default_keyboxd",
-        ] {
-            result[key] = field()?.into();
-        }
-        data["signing"] = result;
-    }
-    ensure!(fields.next().is_none(), "unexpected output from SSH probe");
-    Ok(data)
+        Some(SigningDiagnostic::parse(fields)?)
+    } else {
+        ensure!(fields.next().is_none(), "unexpected output from SSH probe");
+        None
+    };
+    Ok((data, signing))
 }
 pub fn probe(
     host: &str,
     port: Option<u16>,
     protocol: Option<hobo_core::ProxyKind>,
 ) -> Result<Value> {
-    doctor(host, port, protocol, None)
+    doctor(host, port, protocol, None).map(|(probe, _)| probe)
 }
 
 pub fn doctor(
@@ -132,7 +123,7 @@ pub fn doctor(
     port: Option<u16>,
     protocol: Option<hobo_core::ProxyKind>,
     signing: Option<&str>,
-) -> Result<Value> {
+) -> Result<(Value, Option<SigningDiagnostic>)> {
     ensure!(
         protocol.is_none() || port.is_some(),
         "no proxy port configured"
@@ -144,16 +135,12 @@ pub fn doctor(
             matches!(fp.len(), 40 | 64) && fp.bytes().all(|c| c.is_ascii_hexdigit()),
             "invalid GPG fingerprint"
         );
-        let wrapper = include_str!("../../target/src/git-gpg.sh");
-        let (env, _) = wrapper
-            .split_once("# HOBO_DIAGNOSE")
-            .context("missing signing probe")?;
-        body.push_str(env);
+        body.push_str(crate::gpg::ENV);
         body.push_str(include_str!("signing.sh"));
         args = format!(
             " {} {}",
             fp.to_ascii_uppercase(),
-            crate::vault::hash(wrapper.as_bytes())
+            crate::vault::hash(crate::gpg::WRAPPER.as_bytes())
         );
     }
     let script = format!(
@@ -167,14 +154,14 @@ pub fn doctor(
         out.status.success(),
         "SSH probe failed; check host key, login, Linux, Bash and awk"
     );
-    let mut data = diagnostic(
+    let (mut data, signing) = diagnostic(
         &out.stdout,
         port.is_some(),
         protocol.is_some(),
         signing.is_some(),
     )?;
     data["target"] = json!(host);
-    Ok(data)
+    Ok((data, signing))
 }
 
 fn helper(arch: &str) -> Result<&'static [u8]> {
@@ -279,31 +266,44 @@ mod tests {
             "",
         ]
         .join("\0");
-        let d = diagnostic(data.as_bytes(), true, true, false).unwrap();
+        let (d, signing) = diagnostic(data.as_bytes(), true, true, false).unwrap();
+        assert!(signing.is_none());
         assert_eq!(d["listeners"][0]["uid"], 123);
         assert_eq!(d["tools"]["gpg"], false);
         assert_eq!(d["https"], false);
         let signing = [
             "true",
-            "current",
-            "verified",
-            "isolated",
-            "external",
-            "present",
-            "verified",
-            "linked",
-            "verified",
-            "verified",
-            "2.4.9",
-            "2.4.7-unknown",
-            "enabled",
+            "source=external",
+            "agent=verified",
+            "wrapper=current",
+            "home=isolated",
+            "socket=present",
+            "git_config=verified",
+            "agent_version=2.4.7-unknown",
+            "mapping=linked",
+            "signing_key=verified",
+            "public_key=verified",
+            "client_version=2.4.9",
+            "default_keyboxd=enabled",
+            "agent_error=none",
+            "public_key_error=none",
+            "signing_key_error=none",
             "",
         ]
         .join("\0");
-        let d = diagnostic(format!("{data}{signing}").as_bytes(), true, true, true).unwrap();
-        assert_eq!(d["signing"]["agent_version"], "2.4.7-unknown");
-        assert_eq!(d["signing"]["mapping"], "linked");
-        assert_eq!(d["signing"]["signing_key"], "verified");
+        let full = format!("{data}{signing}");
+        let (_, result) = diagnostic(full.as_bytes(), true, true, true).unwrap();
+        let d = serde_json::to_value(result.unwrap()).unwrap();
+        assert_eq!(d["agent_version"], "2.4.7-unknown");
+        assert_eq!(d["mapping"], "linked");
+        assert_eq!(d["signing_key"], "verified");
+        for bad in [
+            format!("{full}agent=failed\0"),
+            full.replace("agent=verified", "agent=unknown"),
+            full.replace("agent=verified", "agent=failed"),
+        ] {
+            assert!(diagnostic(bad.as_bytes(), true, true, true).is_err());
+        }
         assert!(diagnostic(data.as_bytes(), true, true, true).is_err());
         assert!(diagnostic(b"banner", false, false, false).is_err());
         assert!(helper("other").is_err());

@@ -86,6 +86,8 @@ After upgrading, preview with `hobo deploy dev` and update the remote Git wrappe
 - Alternatively, keep one `hobo connect dev --gpg` session open. Each interactive session uses its own agent. Other processes can use the sole active session when the external socket is absent. With multiple candidates, sign inside the intended session.
 - Hobo isolates Git signing in `~/.config/hobo/gnupg` and recreates missing socket links on demand. It refuses to replace an existing socket or conflicting link. After all forwards close, verification still works and signing requires a new grant.
 
+Verification uses the managed public keyring without selecting an agent. If the OS confirms that a leftover external socket has no endpoint, Hobo can use the sole active grant. A timeout or refusal stops signing to prevent switching controllers. Hobo cleans up its own stale registrations and leaves the external socket in place.
+
 `hobo doctor dev` inspects the ordinary remote Git configuration, forwarding source, agent response, socket mapping and key fingerprints. The link may be missing before first use. Git creates it on the next invocation with a working forward. This check neither starts an agent nor signs data. It cannot see overrides in a particular IDE process or repository. Add `--check-agents` for a separate temporary forwarding test.
 
 ## Share a local proxy

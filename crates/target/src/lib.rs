@@ -1,6 +1,7 @@
 //! Linux account changes. Only public deployment data crosses the SSH boundary.
 #![cfg(target_os = "linux")]
 mod conflicts;
+mod gpg;
 use anyhow::{Context, Result, bail, ensure};
 use hobo_core::Deployment;
 use serde::Deserialize;
@@ -176,7 +177,7 @@ fn desired(home: &Path, profile: &Deployment) -> Result<Parts> {
         parts.insert(RING, public);
         parts.insert(COMMON_CONF, Vec::new());
         parts.insert(GPG_CONF, b"no-autostart\n".to_vec());
-        parts.insert(WRAPPER, include_bytes!("git-gpg.sh").to_vec());
+        parts.insert(WRAPPER, gpg::WRAPPER.as_bytes().to_vec());
         let wrapper = format!("{home}/{WRAPPER}");
         config("gpg.format", "openpgp")?;
         config("gpg.program", &wrapper)?;
@@ -390,45 +391,17 @@ fn check_signing_home(home: &Path, managed: bool) -> Result<()> {
     Ok(())
 }
 
-fn remove_forward_link(home: &Path) {
-    let dir = home.join(GPG_HOME);
-    let Ok(output) = Command::new("timeout")
-        .args(["5", "gpgconf", "--list-dirs", "agent-socket"])
-        .env("GNUPGHOME", &dir)
-        .output()
-    else {
-        return;
-    };
-    let path = String::from_utf8_lossy(&output.stdout);
-    let socket = Path::new(path.trim_end());
-    let Some(parent) = socket.parent() else {
-        return;
-    };
-    // SAFETY: getuid takes no arguments and only reads the calling UID.
-    let uid = unsafe { libc::getuid() };
-    let isolated = parent
-        .file_name()
-        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"d."))
-        && [
-            format!("/run/user/{uid}/gnupg"),
-            format!("/run/gnupg/user/{uid}"),
-        ]
-        .iter()
-        .any(|p| parent.parent() == Some(Path::new(p)));
-    if !output.status.success()
-        || (parent != dir && !isolated)
-        || socket.file_name().is_none_or(|s| s != "S.gpg-agent")
-        || !parent
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
-        || !fs::read_link(socket).is_ok_and(|p| p == home.join(".ssh/dev-gpg.sock"))
-    {
-        return;
-    }
-    let _ = fs::remove_file(socket);
-    if parent != dir {
-        let _ = fs::remove_dir(parent);
-    }
+fn cleanup_signing(home: &Path) {
+    // Use only embedded code, even after the deployed wrapper has been removed.
+    let cleanup = format!(
+        "{}\nif shared_dir; then scan_grants repair; remove_mapping; fi",
+        gpg::ENV
+    );
+    let _ = Command::new("timeout")
+        .args(["5", "bash", "-c", &cleanup])
+        .env("HOME", home)
+        .env_remove("BASH_ENV")
+        .status();
 }
 
 pub fn execute(request: Value) -> Result<Value> {
@@ -589,7 +562,7 @@ pub fn execute(request: Value) -> Result<Value> {
             return Err(error);
         }
         if changes.contains(&GPG_CONF) && !parts.contains_key(GPG_CONF) {
-            remove_forward_link(&home);
+            cleanup_signing(&home);
         }
     }
     Ok(result)
