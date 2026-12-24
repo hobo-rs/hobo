@@ -78,6 +78,16 @@ hobo connect dev --agent --gpg
 
 要验证签名，请在主力机运行 `hobo test dev`。经你确认后，Hobo 会在服务器上创建临时仓库，生成并验证一个签名提交和一个签名标签，随后删除临时仓库。测试提交不会推送到远端。
 
+### 在普通 SSH、VS Code 和 AI 工作台中签名
+
+升级后先运行 `hobo deploy dev` 预览，再用 `hobo deploy dev --apply` 更新服务器上的 Git 包装脚本。已打开的远程开发工具可直接使用同一账户的 Git 签名配置，不需要修改启动脚本或导出 `GNUPGHOME`。
+
+- 如果已有 SSH 工具把本机 GPG extra socket 转发到了服务器的 `~/.ssh/dev-gpg.sock`，Git 会优先使用它。Hobo 不负责启动或重连这条外部 SSH 连接。
+- 也可以在主力机保持一个 `hobo connect dev --gpg` 会话。会话内始终使用自己的转发。其他终端在没有上述外部 Socket 时可使用唯一的活动会话。有多个候选会话时，需在选定的会话内签名。
+- Hobo 在 `~/.config/hobo/gnupg` 隔离 Git 签名配置，按需重建缺失的 Socket 链接。遇到其他进程占用的位置会停止，不替换现有链接或 Socket。关闭所有转发后，Git 仍可验签，签名需要重新授权。
+
+`hobo doctor dev` 检查普通远程会话的 Git 配置、转发来源、Agent 响应、Socket 映射和密钥指纹。首次签名前映射可能尚未建立。已有转发可用时，下一次 Git 调用会创建映射。默认检查不启动 Agent、不签名，也无法读取特定 IDE 进程或仓库的配置覆盖。`hobo doctor dev --check-agents` 还会单独新建临时转发进行测试。
+
 ## 共享本机代理
 
 部署时，Hobo 会把代理环境变量写入服务器的 `~/.bashrc`。请先在主力机上启动隧道，再打开新的远端 Bash 会话使用代理。

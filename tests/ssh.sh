@@ -131,9 +131,14 @@ hobo diff demo | jq -e '.changes==[]'
 hobo service start demo --local-port "$upstream"
 wait_for available "$reverse"
 if "$bin" --json service start demo --local-port "$upstream"; then exit 1; fi
-hobo doctor demo | jq -e '.loopback_owned'
+hobo doctor demo | jq -e '.loopback_owned and .signing.socket=="missing" and .signing.public_key=="verified"'
 hobo doctor demo --check-agents | jq -e '.checks.ssh=="verified" and .checks.gpg=="verified"'
 hobo test demo --approve | jq -e '.failed==0 and .checks.commit=="verified" and .checks.tag=="verified" and .checks.github=="skipped"'
+# An independent remote process must sign without inheriting a connect shell.
+mkdir -p -m700 "$remote/.ssh"
+ssh -o ExitOnForwardFailure=yes -R "$remote/.ssh/dev-gpg.sock:$extra" demo \
+    'git init -q editor && cd editor && git commit --allow-empty -qm editor && git verify-commit HEAD'
+if [[ -S "$remote/.ssh/dev-gpg.sock" ]]; then unlink "$remote/.ssh/dev-gpg.sock"; fi
 # Only this PTY represents an interactive user. Keep CI set for unattended calls.
 env -u CI script -qefc "'$bin' connect demo --agent --gpg '$extra' --ttl 40" /dev/null </dev/null
 test -s "$remote/forwarded-path"

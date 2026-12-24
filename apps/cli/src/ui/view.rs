@@ -211,6 +211,49 @@ impl Screen {
             self.note("Signature matches the profile key. Local owner trust is separate.");
         }
     }
+    fn signing_probe(&mut self, d: &Value) {
+        self.row(
+            "Git GPG",
+            &format!(
+                "Wrapper {} / Git config {}",
+                field(d, "wrapper"),
+                field(d, "git_config")
+            ),
+        );
+        let mut home = field(d, "home");
+        if d["default_keyboxd"] == "enabled" {
+            home.push_str(" / default home uses keyboxd");
+        }
+        self.row("GPG home", &home);
+        let source = match d["source"].as_str() {
+            Some("external") => "~/.ssh/dev-gpg.sock",
+            Some("session") => "Hobo session",
+            _ => "Multiple sessions",
+        };
+        self.row("Forward", &format!("{source} / {}", field(d, "socket")));
+        let mut agent = field(d, "agent");
+        for (label, key) in [("agent", "agent_version"), ("client", "client_version")] {
+            let version = field(d, key);
+            if !version.is_empty() {
+                agent.push_str(&format!(" / {label} {version}"));
+            }
+        }
+        self.row("Agent", &agent);
+        self.row("Mapping", &field(d, "mapping"));
+        self.row(
+            "Keys",
+            &format!(
+                "Public {} / signing {}",
+                field(d, "public_key"),
+                field(d, "signing_key")
+            ),
+        );
+        if d["agent"] == "verified" && d["mapping"] == "missing" && d["wrapper"] == "current" {
+            self.note("The next Git signing request will create the missing link.");
+        } else if d["socket"] == "missing" && d["source"] == "external" {
+            self.note("No active GPG forward for ordinary SSH or IDE sessions.");
+        }
+    }
     fn probe(&mut self, d: &Value, name: &str, added: bool) {
         let host = field(d, "target");
         let user = field(d, "user");
@@ -281,11 +324,20 @@ impl Screen {
             }
             if d["signing_profile"] == false {
                 self.row("Signing", "No Hobo signing key deployed");
-            } else if d["gpg_forward"] != true && d["checks"]["gpg"] != "verified" {
+            } else if d["signing"].is_null()
+                && d["gpg_forward"] != true
+                && d["checks"]["gpg"] != "verified"
+            {
                 self.row("Signing", "Public key present, no Hobo GPG session");
+            }
+            if d["signing"].is_object() {
+                self.signing_probe(&d["signing"]);
             }
             if let Some(session) = session(d) {
                 self.row("Session", session);
+            }
+            if d["checks"]["mode"] == "agents" {
+                self.note("Separate temporary forwarding test");
             }
             self.checks(&d["checks"]);
         }
@@ -294,6 +346,11 @@ impl Screen {
         for issue in issues {
             match issue["code"].as_str() {
                 Some("SSH_AGENT_FAILED" | "GPG_AGENT_FAILED") => {}
+                Some("AGENT_SESSION_FAILED") => self.warn(&format!(
+                    "Temporary forwarding test failed. {}",
+                    field(issue, "error")
+                )),
+                Some(code) if code.starts_with("GPG_") => self.warn(&field(issue, "next")),
                 Some("MISSING_TOOL") => missing.push(field(issue, "tool")),
                 Some("UNSAFE_LISTENER") => self
                     .warn("Check the listener owner and SSH GatewayPorts before using this port."),

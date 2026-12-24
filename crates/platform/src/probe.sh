@@ -52,3 +52,10 @@ if ((port)); then
         printf '%s\0' "$curl_ok" "$verified"
     fi
 fi
+if [[ $# == 4 ]]; then
+    if command -v gpg-connect-agent >/dev/null; then printf '%s\0' true; else printf '%s\0' false; fi
+    default_keyboxd=undetected
+    if grep -Eq '^[[:space:]]*use-keyboxd([[:space:]]|$)' "${GNUPGHOME:-$HOME/.gnupg}/common.conf" 2>/dev/null; then
+        default_keyboxd=enabled
+    fi
+fi

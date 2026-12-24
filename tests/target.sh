@@ -3,10 +3,23 @@
 set -euo pipefail
 bin=$(realpath "${1:-target/debug/hobo-target}")
 session=$(realpath crates/platform/src/session.sh)
+src=$(realpath crates)
 base=$(mktemp -d)
 trap 'rm -rf -- "$base"' EXIT
 trap 'echo "::error::target regression failed on line $LINENO" >&2' ERR
-unset GNUPGHOME GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
+cat "$src/platform/src/probe.sh" >"$base/doctor"
+sed '/^# HOBO_DIAGNOSE/,$d' "$src/target/src/git-gpg.sh" >>"$base/doctor"
+cat "$src/platform/src/signing.sh" >>"$base/doctor"
+doctor(){
+    local hash
+    hash=$(sha256sum < "$src/target/src/git-gpg.sh")
+    env -u GNUPGHOME -u HOBO_GPG_SESSION bash "$base/doctor" probe 0 "$fp" "${hash%% *}" >"$base/result"
+    mapfile -d '' fields <"$base/result"
+    [[ ${#fields[@]} == 25 && ${fields[12]} == true && ${fields[13]} == current &&
+       ${fields[14]} == verified && ${fields[24]} == enabled ]] || { declare -p fields; exit 1; }
+    [[ "${fields[*]:15:7}" == "$1" ]] || { declare -p fields; exit 1; }
+}
+unset GNUPGHOME HOBO_GPG_SESSION GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 export GIT_CONFIG_NOSYSTEM=1
 new_home(){
     HOME=$(mktemp -d "$base/home.XXXXXX"); export HOME
@@ -144,25 +157,87 @@ profile=$(jq --arg fingerprint "$fp" --arg public "$(gpg --armor --export "$fp")
 apply deploy
 current
 git init -q
+shared="$HOME/.config/hobo/gnupg"
+extra=$(gpgconf --list-dirs agent-extra-socket)
+mkdir -m700 .ssh .gnupg
+echo use-keyboxd >.gnupg/common.conf
+ln -s "$extra" .ssh/dev-gpg.sock
+socket(){ GNUPGHOME="$shared" gpgconf --list-dirs agent-socket; }
+doctor "isolated external present verified missing verified skipped"
+test ! -L "$(socket)"
+test ! -e "$shared/trustdb.gpg"
+# Ordinary SSH and an IDE with an unrelated GNUPGHOME both use the Git wrapper.
+env -u GNUPGHOME git commit --allow-empty -qm ordinary
+sock=$(socket)
+test "$(readlink "$sock")" = "$HOME/.ssh/dev-gpg.sock"
+doctor "isolated external present verified linked verified verified"
+mv .config/hobo/signing.gpg ring-backup
+doctor "isolated external present verified linked failed skipped"
+mv ring-backup .config/hobo/signing.gpg
+mkdir mock
+printf '#!/bin/sh\nexit 1\n' >mock/gpg-connect-agent
+chmod 700 mock/gpg-connect-agent
+PATH="$HOME/mock:$PATH" doctor "isolated external present failed linked verified skipped"
+unlink "$sock"
+GNUPGHOME="$HOME/.gnupg" git commit --allow-empty -qm ide
+test "$(readlink "$(socket)")" = "$HOME/.ssh/dev-gpg.sock"
+unlink .ssh/dev-gpg.sock
+doctor "isolated external missing skipped linked verified skipped"
+reject git commit --allow-empty -qm lost
+ln -s "$extra" .ssh/dev-gpg.sock
+git commit --allow-empty -qm reconnected
+unlink "$sock"
+ln -s "$HOME/foreign" "$sock"
+doctor "isolated external present verified conflict skipped skipped"
+reject git commit --allow-empty -qm conflict
+test "$(readlink "$sock")" = "$HOME/foreign"
+unlink "$sock"
+unlink .ssh/dev-gpg.sock
+doctor "isolated external missing skipped missing verified skipped"
+# Even if a private key is available in the inherited home, don't use it.
+reject git commit --allow-empty -qm disconnected
+git verify-commit HEAD
+ln -s "$extra" .ssh/dev-gpg.sock
 git commit --allow-empty -qm test
 git tag -m test test
 git verify-commit HEAD
 git verify-tag test
 test "$fp" = "$(git log -1 --format=%GF)"
-mkdir -m700 session
-ln -s "$(gpgconf --list-dirs agent-extra-socket)" session/forward
+unlink .ssh/dev-gpg.sock
+grant=$(mktemp -d /tmp/hobo.XXXXXXXXXXXX)
+ln -s "$extra" "$grant/forward"
 cat >shell <<'SCRIPT'
 #!/bin/bash
 set -eu
-test "$GNUPGHOME" = "$HOME/session/gnupg"
+test "$GNUPGHOME" = "$HOBO_GPG_SESSION/gnupg"
 git commit --allow-empty -qm forwarded
+env -u GNUPGHOME -u HOBO_GPG_SESSION git commit --allow-empty -qm workbench
+second=$(mktemp -d /tmp/hobo.XXXXXXXXXXXX)
+shared="$HOME/.config/hobo/gnupg"
+ln -s "$HOBO_GPG_SESSION/forward" "$second/forward"
+ln -s "$second" "$shared/${second##*/}"
+if env -u GNUPGHOME -u HOBO_GPG_SESSION git commit --allow-empty -qm ambiguous; then exit 1; fi
 git tag -m forwarded forwarded
+unlink "$shared/${second##*/}"
+unlink "$second/forward"
+rmdir "$second"
 git verify-commit HEAD
 git verify-tag forwarded
 test ! -d "$GNUPGHOME/private-keys-v1.d"
 SCRIPT
 chmod 700 shell
-SHELL="$HOME/shell" timeout 20 bash "$session" "$HOME/session"
-test ! -e session
+SHELL="$HOME/shell" timeout 20 bash "$session" "$grant"
+test ! -e "$grant"
+test ! -L "$shared/${grant##*/}"
+reject git commit --allow-empty -qm revoked
 test "$fp" = "$(git log -1 --format=%GF)"
+test "$(cat .gnupg/common.conf)" = use-keyboxd
+test "$(ls -A .gnupg)" = common.conf
+current
+apply restore
+test ! -L "$sock"
+test ! -e "$shared/common.conf"
+test ! -e "$shared/gpg.conf"
+apply deploy
+current
 echo 'Linux account regression passed'

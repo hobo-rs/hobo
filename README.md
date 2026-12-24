@@ -78,6 +78,16 @@ Git can now authenticate over SSH and sign commits and tags through your compute
 
 To test signing, run `hobo test dev` locally. With your approval, Hobo creates a temporary repository on the server, signs and verifies a commit and a tag, then removes the repository. It never pushes the test commit.
 
+### Sign from ordinary SSH, VS Code and AI workspaces
+
+After upgrading, preview with `hobo deploy dev` and update the remote Git wrapper with `hobo deploy dev --apply`. Existing tools running as the same remote user can sign without shell startup changes or an exported `GNUPGHOME`.
+
+- If an SSH tool already forwards your GPG extra socket to `~/.ssh/dev-gpg.sock` on the server, Git prefers that route. The external tool handles SSH reconnects.
+- Alternatively, keep one `hobo connect dev --gpg` session open. Each interactive session uses its own agent. Other processes can use the sole active session when the external socket is absent. With multiple candidates, sign inside the intended session.
+- Hobo isolates Git signing in `~/.config/hobo/gnupg` and recreates missing socket links on demand. It refuses to replace an existing socket or conflicting link. After all forwards close, verification still works and signing requires a new grant.
+
+`hobo doctor dev` inspects the ordinary remote Git configuration, forwarding source, agent response, socket mapping and key fingerprints. The link may be missing before first use. Git creates it on the next invocation with a working forward. This check neither starts an agent nor signs data. It cannot see overrides in a particular IDE process or repository. Add `--check-agents` for a separate temporary forwarding test.
+
 ## Share a local proxy
 
 Deployment sets the proxy environment variables in the server’s `~/.bashrc`. Start the tunnel on your computer before using those settings in a new Bash session.

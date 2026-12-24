@@ -43,6 +43,20 @@ fn distinguish_tcp_https_and_agent_access() {
     assert!(show("doctor", &d).contains("Session   SSH"));
 }
 #[test]
+fn existing_forward_is_distinct_from_temporary_test() {
+    let mut d = probe();
+    d["signing_profile"] = json!(true);
+    d["signing"] = json!({"wrapper":"current","home":"isolated","git_config":"verified",
+        "source":"external","socket":"present","agent":"verified","mapping":"missing",
+        "public_key":"verified","signing_key":"skipped","default_keyboxd":"enabled"});
+    d["checks"] = json!({"mode":"agents","gpg":"verified"});
+    let text = show("doctor", &d);
+    assert!(text.contains("~/.ssh/dev-gpg.sock") && text.contains("keyboxd"));
+    assert!(text.contains("create the missing link") && text.contains("Separate temporary"));
+    assert!(!text.contains("no Hobo GPG session"));
+}
+
+#[test]
 fn actionable_issues() {
     let mut d = probe();
     d["https"] = json!(false);

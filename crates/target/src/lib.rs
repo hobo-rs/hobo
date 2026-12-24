@@ -19,8 +19,11 @@ const GIT: &str = ".gitconfig";
 const RC: &str = ".bashrc";
 const RING: &str = ".config/hobo/signing.gpg";
 const WRAPPER: &str = ".config/hobo/git-gpg";
+const GPG_HOME: &str = ".config/hobo/gnupg";
+const COMMON_CONF: &str = ".config/hobo/gnupg/common.conf";
+const GPG_CONF: &str = ".config/hobo/gnupg/gpg.conf";
 const STATE: &str = ".config/hobo/deployment.json";
-const PATHS: [&str; 6] = [RING, WRAPPER, GIT, RC, AUTH, STATE];
+const PATHS: [&str; 8] = [RING, COMMON_CONF, GPG_CONF, WRAPPER, GIT, RC, AUTH, STATE];
 const BEGIN: &[u8] = b"# >>> hobo managed >>>\n";
 const END: &[u8] = b"# <<< hobo managed <<<\n";
 
@@ -151,6 +154,7 @@ fn desired(home: &Path, profile: &Deployment) -> Result<Parts> {
                 .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)),
             "unsupported signing home"
         );
+        fs::write(tmp.path().join("common.conf"), b"")?;
         command(
             "gpg",
             &["--batch", "--homedir", dir, "--no-autostart", "--import"],
@@ -170,7 +174,9 @@ fn desired(home: &Path, profile: &Deployment) -> Result<Parts> {
         )?;
         ensure!(!public.is_empty(), "GPG fingerprint mismatch");
         parts.insert(RING, public);
-        parts.insert(WRAPPER,b"#!/bin/sh\nexec gpg --no-autostart --no-default-keyring --keyring \"$HOME/.config/hobo/signing.gpg\" \"$@\"\n".to_vec());
+        parts.insert(COMMON_CONF, Vec::new());
+        parts.insert(GPG_CONF, b"no-autostart\n".to_vec());
+        parts.insert(WRAPPER, include_bytes!("git-gpg.sh").to_vec());
         let wrapper = format!("{home}/{WRAPPER}");
         config("gpg.format", "openpgp")?;
         config("gpg.program", &wrapper)?;
@@ -293,7 +299,7 @@ fn merge(
             "manual permission change: {name}"
         );
     }
-    if matches!(name, RING | WRAPPER) {
+    if matches!(name, RING | WRAPPER | COMMON_CONF | GPG_CONF) {
         if tracked {
             ensure!(
                 old.bytes
@@ -358,6 +364,73 @@ fn merge(
     ))
 }
 
+// Verification can leave GnuPG's trust database behind after restore. Never
+// adopt other files or delete the database on behalf of the account.
+fn check_signing_home(home: &Path, managed: bool) -> Result<()> {
+    let dir = home.join(GPG_HOME);
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let meta = dir.symlink_metadata()?;
+    // SAFETY: getuid reads the calling account without dereferencing pointers.
+    let uid = unsafe { libc::getuid() };
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+        "expected a private directory: {GPG_HOME}"
+    );
+    if !managed {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_name() == "trustdb.gpg" && entry.file_type()?.is_file(),
+                "unmanaged GPG home: {GPG_HOME}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn remove_forward_link(home: &Path) {
+    let dir = home.join(GPG_HOME);
+    let Ok(output) = Command::new("timeout")
+        .args(["5", "gpgconf", "--list-dirs", "agent-socket"])
+        .env("GNUPGHOME", &dir)
+        .output()
+    else {
+        return;
+    };
+    let path = String::from_utf8_lossy(&output.stdout);
+    let socket = Path::new(path.trim_end());
+    let Some(parent) = socket.parent() else {
+        return;
+    };
+    // SAFETY: getuid takes no arguments and only reads the calling UID.
+    let uid = unsafe { libc::getuid() };
+    let isolated = parent
+        .file_name()
+        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"d."))
+        && [
+            format!("/run/user/{uid}/gnupg"),
+            format!("/run/gnupg/user/{uid}"),
+        ]
+        .iter()
+        .any(|p| parent.parent() == Some(Path::new(p)));
+    if !output.status.success()
+        || (parent != dir && !isolated)
+        || socket.file_name().is_none_or(|s| s != "S.gpg-agent")
+        || !parent
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
+        || !fs::read_link(socket).is_ok_and(|p| p == home.join(".ssh/dev-gpg.sock"))
+    {
+        return;
+    }
+    let _ = fs::remove_file(socket);
+    if parent != dir {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
 pub fn execute(request: Value) -> Result<Value> {
     let req: Request = serde_json::from_value(request)?;
     let home = std::env::home_dir()
@@ -393,6 +466,9 @@ pub fn execute(request: Value) -> Result<Value> {
     } else {
         Parts::new()
     };
+    if parts.contains_key(GPG_CONF) || !records[GPG_CONF].is_null() {
+        check_signing_home(&home, !records[GPG_CONF].is_null())?;
+    }
     let (previous, dropped) = rotate(
         before[AUTH].bytes.as_deref().unwrap_or_default(),
         &records[AUTH],
@@ -457,8 +533,11 @@ pub fn execute(request: Value) -> Result<Value> {
         vec![]
     };
     let token = hash(&serde_json::to_vec(&(&hashes, &conflicts))?);
+    let signing_change = [RING, WRAPPER, COMMON_CONF, GPG_CONF]
+        .iter()
+        .any(|p| changes.contains(p));
     let mut result = json!({"changes":changes,"files":files,"plan":token,"previous_logins":previous,
-        "retiring_logins":dropped,"login_change":changes.contains(&AUTH),"signing_change":changes.contains(&RING)});
+        "retiring_logins":dropped,"login_change":changes.contains(&AUTH),"signing_change":signing_change});
     if !conflicts.is_empty() {
         result["conflicts"] = json!(conflicts);
     }
@@ -508,6 +587,9 @@ pub fn execute(request: Value) -> Result<Value> {
                 bail!("{error}; check rollback of {}", conflicts.join(", "));
             }
             return Err(error);
+        }
+        if changes.contains(&GPG_CONF) && !parts.contains_key(GPG_CONF) {
+            remove_forward_link(&home);
         }
     }
     Ok(result)
