@@ -27,6 +27,8 @@ jobs:
   checks:
     needs: gate
     uses: ./.github/workflows/ci.yaml
+    with:
+      full: true
   packages:
     needs: checks
     uses: ./.github/workflows/assets.yaml

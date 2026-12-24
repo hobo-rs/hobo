@@ -5,6 +5,11 @@ on:
   pull_request:
     branches: [main]
   workflow_call:
+    inputs:
+      full:
+        description: Run the cross-platform and installer checks for a release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: ${{ fromJSON(inputs.full && '["ubuntu-24.04","windows-2025","macos-15"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -39,29 +44,33 @@ jobs:
             exit 1
           fi
       - name: Check API docs
-        if: runner.os == 'Linux'
+        if: inputs.full && runner.os == 'Linux'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
       - name: Exercise target in temporary homes
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked --bin hobo-target --example loopback
+          cargo build --locked --bin hobo-target
           bash tests/target.sh
       - name: Exercise two controllers in pseudo-terminals
         if: runner.os == 'Linux'
         timeout-minutes: 6
         run: cargo test --locked -p hobo-cli --test controller_pty -- --ignored
       - name: Embed Linux helpers in the native CLI
+        if: inputs.full
         shell: bash
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           cargo xtask build
       - name: Exercise a real SSH session and proxy reconnect on loopback
-        if: runner.os == 'Linux'
+        if: inputs.full && runner.os == 'Linux'
         timeout-minutes: 4
-        run: ssh-agent bash tests/ssh.sh
+        run: |
+          cargo build --locked --example loopback
+          ssh-agent bash tests/ssh.sh
       - name: Exercise the candidate installer offline
+        if: inputs.full
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -71,6 +80,7 @@ jobs:
             cargo xtask install-test target/debug/hobo
           fi
   msrv:
+    if: inputs.full
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
