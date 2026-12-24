@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use semver::Version;
 use std::{
     fs,
-    io::{Read, Seek, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -95,8 +95,13 @@ fn command(dir: &Path, downgrade: bool, verify: bool, recover: bool) -> Result<C
         .env("HOBO_UPDATE_RECOVER", recover.to_string())
         .args(["-NoProfile", "-NonInteractive", "-Command", r#"
             $ErrorActionPreference = 'Stop'
-            $script = [scriptblock]::Create([Console]::In.ReadToEnd())
-            & $script -RecoverOnly:($env:HOBO_UPDATE_RECOVER -eq 'true') -NoPath -Dir $env:HOBO_UPDATE_DIR -FromVersion $env:HOBO_UPDATE_FROM -AllowDowngrade:($env:HOBO_UPDATE_DOWN -eq 'true') -Verify:($env:HOBO_UPDATE_VERIFY -eq 'true')
+            try {
+                $script = [scriptblock]::Create([Console]::In.ReadToEnd())
+                & $script -RecoverOnly:($env:HOBO_UPDATE_RECOVER -eq 'true') -NoPath -Dir $env:HOBO_UPDATE_DIR -FromVersion $env:HOBO_UPDATE_FROM -AllowDowngrade:($env:HOBO_UPDATE_DOWN -eq 'true') -Verify:($env:HOBO_UPDATE_VERIFY -eq 'true')
+            } catch {
+                [Console]::Error.WriteLine($_.Exception.Message)
+                exit 1
+            }
         "#]);
     Ok(cmd)
 }
@@ -113,13 +118,16 @@ fn run(mut cmd: Command, script: &str) -> Result<()> {
         .context("could not start the embedded installer")?;
     let sent = child.stdin.take().unwrap().write_all(script.as_bytes());
     if !child.wait()?.success() {
-        diagnostics.rewind()?;
+        // The final line carries the failure, after any installer progress.
+        let start = diagnostics.metadata()?.len().saturating_sub(8192);
+        diagnostics.seek(SeekFrom::Start(start))?;
         let mut message = Vec::new();
         diagnostics.take(8192).read_to_end(&mut message)?;
-        anyhow::bail!(
-            "installer failed: {}",
-            String::from_utf8_lossy(&message).trim()
-        );
+        let text = String::from_utf8_lossy(&message);
+        let reason = text.lines().rev().map(str::trim)
+            .find(|s| !s.is_empty() && !s.starts_with("Hobo v") && !s.starts_with("Another hobo is on PATH"))
+            .unwrap_or("The installer stopped unexpectedly. Check network access and directory permissions.");
+        anyhow::bail!("{}", crate::ui::clean(reason));
     }
     sent.context("could not send the embedded installer")
 }

@@ -87,7 +87,9 @@ hobo_install() (
             ' "$@"
         fi
     }
-    if [ "$verify" = 1 ]; then command -v gh >/dev/null || die 'Missing gh for --verify'; fi
+    if [ "$verify" = 1 ] && [ -z "$from" ]; then
+        command -v gh >/dev/null || die 'Standalone verification requires GitHub CLI. For updates use hobo update --verify.'
+    fi
     if command -v curl >/dev/null; then transport=curl
     elif command -v wget >/dev/null; then transport=wget
     else die 'Install curl or wget'; fi
@@ -166,10 +168,11 @@ hobo_install() (
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     download() {
+        url=${2:-"$base/$1"}
         if [ "$transport" = curl ]; then
-            curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 "$base/$1" -o "$work/$1"
+            curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 "$url" -o "$work/$1"
         else
-            wget --no-config --https-only --timeout=30 --tries=3 -qO "$work/$1" "$base/$1"
+            wget --no-config --https-only --timeout=30 --tries=3 -qO "$work/$1" "$url"
         fi
     }
     download SHA256SUMS
@@ -180,7 +183,35 @@ hobo_install() (
         END {if(bad||!d) exit 1;print d}
     ' "$work/SHA256SUMS") || die 'Invalid checksum manifest'
     [ "$expected" = "$(hash "$work/$archive")" ] || die 'SHA-256 mismatch'
-    if [ "$verify" = 1 ]; then bounded 120 gh attestation verify "$work/$archive" --repo hobo-rs/hobo >&2; fi
+    if [ "$verify" = 1 ]; then
+        if [ -n "$from" ]; then
+            # Never run the downloaded executable to verify itself.
+            proof=$(bounded 120 "$binary" __verify-archive "$tag" "$archive" "$expected") || {
+                status=$?
+                [ "$status" != 124 ] || die 'Release verification timed out'
+                exit "$status"
+            }
+            [ "$proof" = verified ] || die 'Hobo did not confirm release provenance'
+        else
+            # Bootstrap has no trusted Hobo yet. Give gh the public bundles directly.
+            download attestations.json "https://api.github.com/repos/hobo-rs/hobo/attestations/sha256:$expected" ||
+                die 'Cannot download public attestations. Check the network or GitHub rate limit.'
+            [ "$(wc -c < "$work/attestations.json")" -le 2097152 ] || die 'GitHub attestation response is too large.'
+            if command -v jq >/dev/null; then
+                jq -c '.attestations[].bundle | select(. != null)' "$work/attestations.json" > "$work/proofs.jsonl"
+            elif command -v python3 >/dev/null; then
+                python3 -I -c 'import json,sys
+for entry in json.load(sys.stdin)["attestations"]:
+    if entry.get("bundle"): print(json.dumps(entry["bundle"]))' < "$work/attestations.json" > "$work/proofs.jsonl"
+            else
+                die 'Standalone verification needs jq or Python 3 to read public attestations.'
+            fi
+            [ -s "$work/proofs.jsonl" ] || die 'No public build attestation found for this archive.'
+            bounded 120 gh attestation verify "$work/$archive" --bundle "$work/proofs.jsonl" --repo hobo-rs/hobo \
+                --signer-workflow hobo-rs/hobo/.github/workflows/release.yaml --source-ref "refs/tags/$tag" >&2
+        fi
+        [ "$expected" = "$(hash "$work/$archive")" ] || die 'Archive changed during verification'
+    fi
     tar -tzf "$work/$archive" > "$work/names"
     [ "$(sort "$work/names")" = "$(printf 'LICENSE\nhobo')" ] || die 'Unexpected archive entries'
     tar -tvzf "$work/$archive" > "$work/list"

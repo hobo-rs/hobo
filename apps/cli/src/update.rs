@@ -1,7 +1,9 @@
 //! Explicit updates and advisory, rate-limited checks. No identity data is sent.
 mod checks;
 mod install;
+mod provenance;
 pub use checks::{notify, refresh_in_background};
+pub use provenance::verify_archive;
 
 use crate::ui;
 use anyhow::{Context, Result, ensure};
@@ -25,7 +27,7 @@ pub struct Options {
     /// Permit installation of an older version
     #[arg(long)]
     allow_downgrade: bool,
-    /// Also verify the release archive with gh attestation verify
+    /// Verify the archive against public GitHub build provenance (no gh or login required)
     #[arg(long)]
     verify: bool,
     /// Approve installation without prompting

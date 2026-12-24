@@ -51,6 +51,13 @@ enum Action {
     Update(update::Options),
     #[command(name = "__check-update", hide = true)]
     CheckUpdate,
+    // The embedded installer has already checked the archive against SHA256SUMS.
+    #[command(name = "__verify-archive", hide = true)]
+    VerifyArchive {
+        tag: String,
+        archive: String,
+        digest: String,
+    },
     /// Start or stop a user proxy and manage login startup
     Service(service::Service),
     /// Open an interactive SSH session; forwarding is opt-in
@@ -370,6 +377,14 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
     use Action::*;
     match action {
         Update(options) => update::run(options, out),
+        VerifyArchive {
+            tag,
+            archive,
+            digest,
+        } => {
+            update::verify_archive(&tag, &archive, &digest)?;
+            Ok(Value::Null)
+        }
         CheckUpdate => {
             update::refresh_in_background();
             Ok(Value::Null)
@@ -767,7 +782,11 @@ fn main() -> std::process::ExitCode {
         && !out.quiet
         && !matches!(
             cli.command,
-            Action::Update(_) | Action::CheckUpdate | Action::Daemon { .. } | Action::Service(_)
+            Action::Update(_)
+                | Action::CheckUpdate
+                | Action::VerifyArchive { .. }
+                | Action::Daemon { .. }
+                | Action::Service(_)
         );
     // Keep the registered name for guidance even when SSH uses a different host.
     let alias = match &cli.command {
@@ -803,6 +822,12 @@ fn main() -> std::process::ExitCode {
             "{}",
             json!({"schema":1,"command":command,"status":status,"exitCode":code,"result":data})
         )
+    } else if command == "__verify-archive" {
+        if code == 0 {
+            println!("verified");
+        } else if let Some(message) = data["error"].as_str() {
+            eprintln!("{message}");
+        }
     } else if code == 1 || code == 130 {
         eprintln!("{}", out.render(&command, alias.as_deref(), &data, status))
     } else {

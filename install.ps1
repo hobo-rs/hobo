@@ -48,15 +48,22 @@ function Install-Hobo {
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
         $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
         $p = [Diagnostics.Process]::Start($info)
         try {
             $output = $p.StandardOutput.ReadToEndAsync()
+            $errors = $p.StandardError.ReadToEndAsync()
             if (!$p.WaitForExit($Seconds * 1000)) {
                 $p.Kill()
                 $null = $p.WaitForExit(3000)
                 throw "Verification timed out: $File"
             }
-            if ($p.ExitCode -ne 0 -or !$output.Wait(3000)) { throw "Verification failed: $File" }
+            if (!$output.Wait(3000) -or !$errors.Wait(3000)) { throw 'Verification output timed out' }
+            if ($p.ExitCode -ne 0) {
+                if ($Arguments.StartsWith('__verify-archive ') -and $errors.Result.Trim()) { throw $errors.Result.Trim() }
+                if ($Arguments.StartsWith('attestation ')) { throw 'GitHub CLI could not verify the public release proof. Check the network and gh version.' }
+                throw 'Hobo version check failed'
+            }
             return $output.Result.TrimEnd([char[]]"`r`n")
         } finally { $p.Dispose() }
     }
@@ -127,8 +134,7 @@ function Install-Hobo {
             [IO.File]::Delete($marker)
         } catch { return }
     }
-    function Get-Asset([string]$Name) {
-        $url = "$base/$tag/$Name"
+    function Get-Asset([string]$Name, [string]$url = "$base/$tag/$Name") {
         $file = Join-Path $work $Name
         for ($i = 0; $i -lt 3; $i++) {
             try {
@@ -151,9 +157,19 @@ function Install-Hobo {
                         $uri = [uri]::new($uri,$response.Headers['Location'])
                     } finally { $response.Dispose() }
                 }
-            } catch { if ($i -lt 2) { Start-Sleep -Seconds 1 } }
+            } catch {
+                $errorResponse = $_.Exception.GetBaseException().Response
+                if ($Name -eq 'attestations.json' -and $errorResponse) {
+                    $status = [int]$errorResponse.StatusCode
+                    if ($status -eq 429 -or ($status -eq 403 -and $errorResponse.Headers['X-RateLimit-Remaining'] -eq '0')) {
+                        throw 'GitHub attestation rate limit reached. Retry later.'
+                    }
+                    if ($status -eq 404) { throw 'No public build attestation found for this archive.' }
+                }
+                if ($i -lt 2) { Start-Sleep -Seconds 1 }
+            }
         }
-        throw "Unable to download $Name"
+        throw "Unable to download $Name. Check the network or proxy."
     }
     if ($env:OS -ne 'Windows_NT') { throw 'Use install.sh on Unix' }
     Test-Tag $tag
@@ -177,7 +193,10 @@ function Install-Hobo {
     Write-Info "Hobo $tag  $archive  ->  $binary"
     $onPath = Get-Command hobo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($onPath -and $onPath.Source -ne $binary) { Write-Info "Another hobo is on PATH at $($onPath.Source)" }
-    if ($Verify) { $gh = (Get-Command gh.exe -CommandType Application -ErrorAction Stop).Source }
+    if ($Verify -and !$FromVersion) {
+        $gh = (Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+        if (!$gh) { throw 'Standalone verification requires GitHub CLI. For updates use hobo update --verify.' }
+    }
     $txn = Join-Path $Dir '.hobo-transaction'
     $lock = $null
     try {
@@ -239,7 +258,26 @@ function Invoke-Installation {
         $zip = Join-Path $work $archive
         if ($items.Keys -cnotcontains $archive -or $items[$archive] -cne (Read-Hash $zip)) { throw 'SHA-256 mismatch' }
         if ($Verify) {
-            $null = Invoke-Bounded $gh ('attestation verify "' + $zip + '" --repo ' + $repo) 120
+            if ($FromVersion) {
+                # Only the installed, receipt-checked Hobo may verify the candidate.
+                $proof = Invoke-Bounded $binary "__verify-archive $tag $archive $($items[$archive])" 120
+                if ($proof -cne 'verified') { throw 'Hobo did not confirm release provenance' }
+            } else {
+                # Bootstrap has no trusted Hobo yet. Give gh the public bundles directly.
+                Get-Asset 'attestations.json' "https://api.github.com/repos/$repo/attestations/sha256:$($items[$archive])"
+                $jsonPath = Join-Path $work 'attestations.json'
+                if ((Get-Item -LiteralPath $jsonPath).Length -gt 2MB) { throw 'GitHub attestation response is too large.' }
+                $response = [IO.File]::ReadAllText($jsonPath) | ConvertFrom-Json
+                $proofs = @($response.attestations | Where-Object { $_.bundle } | ForEach-Object {
+                    ConvertTo-Json -InputObject $_.bundle -Compress -Depth 50
+                })
+                if (!$proofs.Count) { throw 'No public build attestation found for this archive.' }
+                $bundle = Join-Path $work 'proofs.jsonl'
+                [IO.File]::WriteAllLines($bundle,[string[]]$proofs)
+                $argsLine = 'attestation verify "' + $zip + '" --bundle "' + $bundle + '" --repo ' + $repo
+                $null = Invoke-Bounded $gh "$argsLine --signer-workflow $repo/.github/workflows/release.yaml --source-ref refs/tags/$tag" 120
+            }
+            if ((Read-Hash $zip) -cne $items[$archive]) { throw 'Archive changed during verification' }
         }
         $candidate = Join-Path $work 'hobo.exe'
         $stream = [IO.Compression.ZipFile]::OpenRead($zip)

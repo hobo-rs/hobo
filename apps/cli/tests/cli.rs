@@ -73,6 +73,36 @@ fn update_requires_approval_in_scripts() {
     );
 }
 #[test]
+fn verify_rejects_modified_installs_before_network_or_gh_and_hides_shell_traces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let binary = dir.join(if cfg!(windows) { "hobo.exe" } else { "hobo" });
+    std::fs::copy(env!("CARGO_BIN_EXE_hobo"), &binary).unwrap();
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let receipt = format!("{tag} {}\n", "0".repeat(64));
+    std::fs::write(dir.join(".hobo-install"), &receipt).unwrap();
+    let result = Command::new(&binary)
+        .env("HOBO_HOME", dir)
+        .args(["--json", "update", "--version", tag, "--verify"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success() && result.stderr.is_empty());
+    let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let reason = data["result"]["error"].as_str().unwrap();
+    assert!(
+        matches!(
+            reason,
+            "Existing file modified" | "Existing binary was modified"
+        ),
+        "{reason}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".hobo-install")).unwrap(),
+        receipt
+    );
+}
+
+#[test]
 fn running_cli_recovers_an_interrupted_replacement_before_version_comparison() {
     use hobo_platform::vault::hash;
     use std::fs;

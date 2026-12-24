@@ -40,16 +40,19 @@ The command above adds `%LOCALAPPDATA%\Hobo\bin` to both your user `PATH` and th
 ```sh
 hobo update --check
 hobo update
-hobo update --version v0.1.2
+hobo update --verify
+hobo update --version v0.1.3
 ```
 
-`--check` looks up the latest stable GitHub release. Run `hobo update` to review the version and installation directory before confirming. Use `--version` for a specific release, including prereleases. Downgrading also requires `--allow-downgrade`. For unattended updates use `hobo update --yes --json`. Add `--verify` to verify build provenance with GitHub CLI. For an already installed version this still downloads the archive, verifies its provenance and compares the executable digest without reinstalling. JSON reports the outcome in `outcome`, the starting version in `current`, the resulting version in `installed`, and whether provenance was verified in `verified`.
+`--check` looks up the latest stable GitHub release. Run `hobo update` to review the version and installation directory before confirming. Use `--version` for a specific release, including prereleases. Downgrading also requires `--allow-downgrade`. For unattended updates use `hobo update --yes --json`.
+
+`hobo update --verify` fetches public GitHub attestations anonymously and uses embedded Sigstore trust roots to verify the signature, certificate and transparency log locally. It checks the repository, release workflow, tag, archive name and SHA-256. No GitHub login or `gh` installation is needed. For an already installed version this still downloads and verifies the archive and compares the executable digest without reinstalling. Rate limits, missing attestations or verification errors stop the update. Retry later if rate limited. JSON reports the outcome in `outcome`, the starting version in `current`, the resulting version in `installed`, and whether provenance was verified in `verified`.
 
 Updates require an installation managed by the official installer. Hobo uses its embedded installer to verify the `.hobo-install` receipt, SHA-256 checksums, archive contents and executable version. A failed post-install check rolls back the binary and receipt. Updates leave PATH, identity data, remote settings and running services alone.
 
 The standalone installer and self-update share an installation lock. Version checks time out after 15 seconds and provenance verification after 120 seconds. If replacement was interrupted, the next update checks the backups and digests in `.hobo-transaction`. Rerun the command after recovery. Unexpected files stop recovery and leave the backups for inspection. `--check` skips recovery. On Windows, later installations or updates retry cleanup of old executables still held by services after checking their digests.
 
-For older versions without `update` or manual installations, use the installation instructions above and keep unmanaged files separate.
+For older versions without `update` or manual installations, use the installation instructions above and keep unmanaged files separate. For first-time installation, the standalone scripts' optional `-Verify` (Windows) or `--verify` (Unix) uses GitHub CLI to verify public bundles without signing in. The Unix script also needs `jq` or Python 3.
 
 After successful interactive commands, Hobo checks GitHub in the background at most once every 24 hours. It shows a notice once per new version on a subsequent command, even after more than 24 hours, and never installs automatically. Check state lives in `~/.hobo/update.json` or under `HOBO_HOME`. CI, non-interactive runs, `--json`, `--quiet`, `--no-input`, service and daemon commands skip background checks. Set `HOBO_NO_UPDATE_CHECK=1` to opt out. Manual updates still work.
 
