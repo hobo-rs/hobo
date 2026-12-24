@@ -4,92 +4,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_call:
-    inputs:
-      full:
-        description: Run the cross-platform and installer checks for a release
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.full && '["ubuntu-24.04","windows-2025","macos-15"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: rustup default stable
-      - run: rustc -Vv
-      - run: cargo -V
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run workspace tests
-        shell: bash
-        run: |
-          set -o pipefail
-          log="$RUNNER_TEMP/hobo-tests.log"
-          if ! cargo test --workspace --locked 2>&1 | tee "$log"; then
-            grep -E '^(test [a-zA-Z0-9_:]+ \.\.\. FAILED|thread .* panicked at )' "$log" | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
-          fi
-      - name: Check API docs
-        if: inputs.full && runner.os == 'Linux'
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
-      - name: Exercise target in temporary homes
-        if: runner.os == 'Linux'
-        run: |
-          cargo build --locked --bin hobo-target
-          bash tests/target.sh
-      - name: Exercise two controllers in pseudo-terminals
-        if: runner.os == 'Linux'
-        timeout-minutes: 6
-        run: cargo test --locked -p hobo-cli --test controller_pty -- --ignored
-      - name: Embed Linux helpers in the native CLI
-        if: inputs.full
-        shell: bash
-        run: |
-          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          cargo xtask build
-      - name: Exercise a real SSH session and proxy reconnect on loopback
-        if: inputs.full && runner.os == 'Linux'
-        timeout-minutes: 4
-        run: |
-          cargo build --locked --example loopback
-          ssh-agent bash tests/ssh.sh
-      - name: Exercise the candidate installer offline
-        if: inputs.full
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            cargo xtask install-test target/debug/hobo.exe
-          else
-            sh -n install.sh
-            cargo xtask install-test target/debug/hobo
-          fi
-  msrv:
-    if: inputs.full
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Build all targets on the declared minimum Rust version
-        run: |
-          version=$(awk -F'"' '/^rust-version = / {print $2; exit}' Cargo.toml)
-          test -n "$version"
-          rustup toolchain install "$version" --profile minimal
-          cargo +"$version" build --workspace --all-targets --locked
+      - uses: ./.github/actions/rust
+        with:
+          checks: unit

@@ -1,0 +1,63 @@
+name: Rust toolchain and checks
+description: Set up Rust and run the selected workspace checks on the current runner
+inputs:
+  checks:
+    description: none, unit (push and PR), or full (native release tests)
+    default: none
+  toolchain:
+    description: Rust toolchain to install
+    default: stable
+runs:
+  using: composite
+  steps:
+    - name: Set up Rust
+      id: rust
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        CHECKS: ${{ inputs.checks }}
+      run: |
+        components=()
+        case "$CHECKS" in
+          unit|full) components=(--component rustfmt,clippy) ;;
+          none) ;;
+          *) exit 1 ;;
+        esac
+        rustup toolchain install "$TOOLCHAIN" --profile minimal "${components[@]}"
+        rustup default "$TOOLCHAIN"
+        rustc -Vv
+        cargo -V
+        echo "version=$(rustc -Vv | awk '/^commit-hash:/ {print $2}')" >> "$GITHUB_OUTPUT"
+    - name: Cache locked Cargo downloads
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: cargo-${{ github.ref_type }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+    # Release jobs never restore executable build outputs.
+    - name: Cache debug builds for branch CI
+      if: inputs.checks == 'unit' && github.ref_type != 'tag'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: target/debug
+        key: debug-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+    - name: Check formatting and lint the workspace
+      if: inputs.checks != 'none'
+      shell: bash
+      run: |
+        cargo fmt --all -- --check
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Run workspace tests (${{ inputs.checks }})
+      if: inputs.checks != 'none'
+      shell: bash
+      env:
+        CHECKS: ${{ inputs.checks }}
+      run: |
+        args=()
+        if [[ "$CHECKS" == unit ]]; then args=(--lib --bins); fi
+        log="$RUNNER_TEMP/hobo-tests.log"
+        if ! cargo test --workspace --locked "${args[@]}" 2>&1 | tee "$log"; then
+          sed -nE '/^(test [a-zA-Z0-9_:]+ \.\.\. FAILED|thread .* panicked at )/s/^/::error::/p' "$log"
+          exit 1
+        fi

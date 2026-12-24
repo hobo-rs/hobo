@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && $UID != 0 ]]
 umask 077
-bin=$(realpath target/debug/hobo)
+bin=$(realpath "${1:-target/debug/hobo}")
 peer=$(realpath target/debug/examples/loopback)
 base=$(mktemp -d "$HOME/hobo.XXXXXXXX")
 remote=$base/target

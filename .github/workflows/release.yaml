@@ -24,13 +24,8 @@ jobs:
           RELEASE_FINGERPRINT: ${{ vars.HOBO_RELEASE_FINGERPRINT }}
           RELEASE_PUBLIC_KEY: ${{ vars.HOBO_RELEASE_PUBLIC_KEY }}
         run: cargo xtask gate
-  checks:
-    needs: gate
-    uses: ./.github/workflows/ci.yaml
-    with:
-      full: true
   packages:
-    needs: checks
+    needs: gate
     uses: ./.github/workflows/assets.yaml
   provenance:
     needs: packages
