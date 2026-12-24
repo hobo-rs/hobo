@@ -35,6 +35,24 @@ irm https://github.com/hobo-rs/hobo/releases/latest/download/install.ps1 | iex
 
 The command above adds `%LOCALAPPDATA%\Hobo\bin` to both your user `PATH` and the current PowerShell session. You can run `hobo --version` right away. If you use the v0.1.0 installer, open a new terminal first.
 
+## Update Hobo
+
+```sh
+hobo update --check
+hobo update
+hobo update --version v0.1.2
+```
+
+`--check` looks up the latest stable GitHub release. Run `hobo update` to review the version and installation directory before confirming. Use `--version` for a specific release, including prereleases. Downgrading also requires `--allow-downgrade`. For unattended updates use `hobo update --yes --json`. Add `--verify` to verify build provenance with GitHub CLI. For an already installed version this still downloads the archive, verifies its provenance and compares the executable digest without reinstalling. JSON reports the outcome in `outcome`, the starting version in `current`, the resulting version in `installed`, and whether provenance was verified in `verified`.
+
+Updates require an installation managed by the official installer. Hobo uses its embedded installer to verify the `.hobo-install` receipt, SHA-256 checksums, archive contents and executable version. A failed post-install check rolls back the binary and receipt. Updates leave PATH, identity data, remote settings and running services alone.
+
+The standalone installer and self-update share an installation lock. Version checks time out after 15 seconds and provenance verification after 120 seconds. If replacement was interrupted, the next update checks the backups and digests in `.hobo-transaction`. Rerun the command after recovery. Unexpected files stop recovery and leave the backups for inspection. `--check` skips recovery. On Windows, later installations or updates retry cleanup of old executables still held by services after checking their digests.
+
+For older versions without `update` or manual installations, use the installation instructions above and keep unmanaged files separate.
+
+After successful interactive commands, Hobo checks GitHub in the background at most once every 24 hours. It shows a notice once per new version on a subsequent command, even after more than 24 hours, and never installs automatically. Check state lives in `~/.hobo/update.json` or under `HOBO_HOME`. CI, non-interactive runs, `--json`, `--quiet`, `--no-input`, service and daemon commands skip background checks. Set `HOBO_NO_UPDATE_CHECK=1` to opt out. Manual updates still work.
+
 ## Set up your first server
 
 Run these commands **on your computer**. Replace `dev` with a trusted SSH alias whose host key you have verified. Check that `ssh dev` works without a password prompt.

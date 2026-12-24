@@ -115,7 +115,7 @@ fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
         );
     }
     fs::write(&file, data)?;
-    let run = |args: &[&str], ok: bool| -> Result<()> {
+    let run = |args: &[&str], ok: bool| -> Result<String> {
         let mut runner = Command::new(shell);
         // PowerShell 5 must discover its own inbox modules when started from pwsh.
         if windows {
@@ -132,7 +132,7 @@ fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
             result.status,
             String::from_utf8_lossy(&result.stderr).replace(['\r', '\n'], " ")
         );
-        Ok(())
+        Ok(String::from_utf8_lossy(&result.stderr).into_owned())
     };
     run(&[dry], true)?;
     ensure!(!dest.exists(), "dry run changed the destination");
@@ -151,12 +151,118 @@ fn exercise(base: &Path, dir: &Path, archive: &str, shell: &str) -> Result<()> {
         binary.metadata()?.modified()? == stamp,
         "reinstalled unchanged version"
     );
-    fs::write(
-        dest.join(".hobo-install"),
-        format!("v99999.7.1 {}\n", hash(&original)),
-    )?;
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let lock = options.open(dest.join(".hobo-update.lock"))?;
+        #[cfg(unix)]
+        lock.try_lock()?;
+        let error = run(&[], false)?;
+        ensure!(
+            error.to_lowercase().contains("another update"),
+            "lock not honored: {error}"
+        );
+        drop(lock);
+    }
+    if windows {
+        let marker = dest.join(format!(".hobo-{}.previous.sha256", "a".repeat(32)));
+        let image = marker.with_extension("");
+        fs::write(&image, b"retired")?;
+        fs::write(&marker, hash(b"unknown"))?;
+        run(&[], true)?;
+        ensure!(image.exists(), "removed an unrecognized image");
+        fs::write(&marker, hash(b"retired"))?;
+        run(&[], true)?;
+        ensure!(
+            !image.exists() && !marker.exists(),
+            "old image not cleaned up"
+        );
+    }
+    // Force a failure after both files have been replaced, then verify that
+    // the executable and receipt were restored together.
+    let receipt = dest.join(".hobo-install");
+    let previous = b"previous installation";
+    let installed = format!("v99999.7.1 {}\n", hash(previous));
+    fs::write(&binary, previous)?;
+    fs::write(&receipt, &installed)?;
+    let (from, check, fail) = if windows {
+        (
+            "-FromVersion",
+            "        Test-Version $binary",
+            "        throw 'post-install failure'",
+        )
+    } else {
+        (
+            "--from-version",
+            "    check_version \"$binary\"",
+            "    die 'post-install failure'",
+        )
+    };
     run(&[], false)?;
-    run(&[down], true)?;
+    run(&[down, from, "v0.0.1"], false)?;
+    let script = fs::read_to_string(&file)?;
+    ensure!(
+        script.matches(check).count() == 1,
+        "missing post-install check"
+    );
+    fs::write(&file, script.replace(check, fail))?;
+    let error = run(&[down, from, "v99999.7.1"], false)?;
+    ensure!(
+        error.contains("post-install failure"),
+        "wrong failure stage: {error}"
+    );
+    ensure!(
+        fs::read(&binary)? == previous && fs::read_to_string(&receipt)? == installed,
+        "failed update did not roll back"
+    );
+    let timeout = if windows {
+        r#"        Invoke-Bounded (Join-Path $PSHOME 'powershell.exe') '-NoProfile -Command "Start-Sleep 60"' 1"#
+            .replace("powershell.exe", if shell=="pwsh" {"pwsh.exe"} else {"powershell.exe"})
+    } else {
+        "    bounded 1 sleep 60 || die 'Verification timed out'".to_string()
+    };
+    fs::write(&file, script.replace(check, &timeout))?;
+    let error = run(&[down, from, "v99999.7.1"], false)?;
+    ensure!(
+        error.contains("Verification timed out")
+            && fs::read(&binary)? == previous
+            && fs::read_to_string(&receipt)? == installed,
+        "timeout did not roll back: {error}"
+    );
+    fs::write(&file, &script)?;
+
+    // Recreate an interruption between binary and receipt replacement.
+    let txn = dest.join(".hobo-transaction");
+    fs::create_dir(&txn)?;
+    fs::write(txn.join("receipt"), &installed)?;
+    fs::write(txn.join("next"), format!("{TAG} {}\n", hash(&original)))?;
+    fs::write(&binary, &original)?;
+    fs::write(txn.join("previous"), "unknown")?;
+    let recover = if windows {
+        "-RecoverOnly"
+    } else {
+        "--recover-only"
+    };
+    run(&[recover], false)?;
+    ensure!(
+        fs::read(&binary)? == original && txn.exists(),
+        "unsafe recovery"
+    );
+    fs::write(txn.join("previous"), previous)?;
+    run(&[recover], true)?;
+    ensure!(
+        !txn.exists()
+            && fs::read(&binary)? == previous
+            && fs::read_to_string(&receipt)? == installed,
+        "interrupted update not restored"
+    );
+    run(&[down, from, "v99999.7.1"], true)?;
+    ensure!(fs::read(&binary)? == original, "update failed");
 
     let sums = dir.join(SUMS);
     let good = fs::read_to_string(&sums)?;

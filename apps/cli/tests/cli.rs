@@ -16,6 +16,102 @@ fn invoke(args: &[&str]) -> (bool, Value) {
     );
     (result.status.success(), json)
 }
+
+#[test]
+fn update_is_explicit_and_machine_readable() {
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let (ok, status) = invoke(&["update", "--version", tag]);
+    assert!(ok);
+    assert_eq!(status["result"]["current"], tag);
+    assert_eq!(status["result"]["updated"], false);
+    assert_eq!(status["result"]["installed"], tag);
+    assert_eq!(status["result"]["verified"], false);
+    // Explicit verification must reach the installer preflight even at the current version.
+    let (ok, result) = invoke(&["update", "--version", tag, "--verify"]);
+    assert!(!ok);
+    assert!(
+        result["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unmanaged installation")
+    );
+    for args in [
+        &["update", "--version", "v0.0.0", "--yes"][..],
+        &["update", "--version", "v990.0.0", "--yes"],
+        &["update", "--check", "--yes"],
+        &["update", "--version", "v1.2.3/../other"],
+    ] {
+        let (ok, data) = invoke(args);
+        assert!(!ok);
+        assert_eq!(data["status"], "error");
+    }
+}
+
+#[test]
+fn update_requires_approval_in_scripts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let binary = tmp
+        .path()
+        .join(if cfg!(windows) { "hobo.exe" } else { "hobo" });
+    std::fs::copy(env!("CARGO_BIN_EXE_hobo"), &binary).unwrap();
+    let receipt = format!(
+        "v{} {}",
+        env!("CARGO_PKG_VERSION"),
+        hobo_platform::vault::hash(&std::fs::read(&binary).unwrap())
+    );
+    std::fs::write(tmp.path().join(".hobo-install"), &receipt).unwrap();
+    let output = Command::new(&binary)
+        .args(["--json", "update", "--version", "v990.0.0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && output.stderr.is_empty());
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(data["result"]["error"].as_str().unwrap().contains("--yes"));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(".hobo-install")).unwrap(),
+        receipt
+    );
+}
+#[test]
+fn running_cli_recovers_an_interrupted_replacement_before_version_comparison() {
+    use hobo_platform::vault::hash;
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let binary = dir.join(if cfg!(windows) { "hobo.exe" } else { "hobo" });
+    fs::copy(env!("CARGO_BIN_EXE_hobo"), &binary).unwrap();
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let txn = dir.join(".hobo-transaction");
+    fs::create_dir(&txn).unwrap();
+    let previous = b"older binary";
+    let old = format!("v0.0.1 {}\n", hash(previous));
+    fs::write(dir.join(".hobo-install"), &old).unwrap();
+    fs::write(txn.join("receipt"), &old).unwrap();
+    fs::write(
+        txn.join("next"),
+        format!("{tag} {}\n", hash(&fs::read(&binary).unwrap())),
+    )
+    .unwrap();
+    fs::write(txn.join("previous"), previous).unwrap();
+    let result = Command::new(&binary)
+        .env("HOBO_HOME", dir)
+        .args(["--json", "update", "--version", tag, "--yes"])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(!result.status.success());
+    assert!(
+        json["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted update recovered"),
+        "{json}"
+    );
+    assert_eq!(fs::read(&binary).unwrap(), previous);
+    assert_eq!(fs::read_to_string(dir.join(".hobo-install")).unwrap(), old);
+    assert!(!txn.exists());
+}
+
 #[test]
 fn summaries_keep_diagnostics_and_machine_output_separate() {
     let dir = tempfile::tempdir().unwrap();

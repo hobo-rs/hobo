@@ -35,6 +35,24 @@ irm https://github.com/hobo-rs/hobo/releases/latest/download/install.ps1 | iex
 
 上面的命令会将 `%LOCALAPPDATA%\Hobo\bin` 同时加入用户和当前 PowerShell 会话的 `PATH`，安装后可直接运行 `hobo --version`。如果使用的是 v0.1.0 安装脚本，请先重新打开终端。
 
+## 更新 Hobo
+
+```sh
+hobo update --check
+hobo update
+hobo update --version v0.1.2
+```
+
+`--check` 只查询 GitHub 最新稳定版。直接运行 `hobo update` 会先显示版本和安装目录，确认后才替换当前程序。指定版本可以选择预发布版，降级还需加 `--allow-downgrade`。脚本中使用 `hobo update --yes --json`。如需通过 GitHub CLI 额外验证构建来源，加 `--verify`。目标版本与当前版本相同时，`--verify` 仍会下载安装包、验证来源并对比程序摘要，不会重装。JSON 中 `outcome` 标识操作结果，`current` 是启动命令时的版本，`installed` 是操作后的版本，`verified` 表示是否通过了额外的来源验证。
+
+更新只支持官方安装脚本管理的安装目录，复用内置安装脚本检查 `.hobo-install`、SHA-256、压缩包内容和程序版本。替换后验证失败会回滚程序和安装记录。更新不修改 PATH、身份或远程配置，也不会终止运行中的服务。
+
+独立安装器和自更新共用安装目录锁。程序版本检查限时 15 秒，来源验证限时 120 秒。若替换过程中异常中断，下次执行更新时会检查 `.hobo-transaction` 中的备份和摘要。恢复成功后，请重新运行更新命令。若记录不匹配，Hobo 会停止并保留备份供排查。`--check` 不触发恢复。Windows 上仍被服务占用的旧程序会留到后续安装或更新时再核对摘要并清理。
+
+手动安装或旧版没有 `update` 命令时，请使用上面的安装方式，避免直接覆盖未知来源的文件。
+
+日常交互命令成功后，Hobo 最多每 24 小时在后台查询一次 GitHub。发现新版本会在后续交互命令结束时提示一次，即使两次使用相隔超过 24 小时也能收到提醒。后台不会自动安装。检查结果保存在 `~/.hobo/update.json`（设置了 `HOBO_HOME` 时使用该目录）。CI、非交互、`--json`、`--quiet`、`--no-input` 以及服务和守护进程命令会跳过后台检查。设置环境变量 `HOBO_NO_UPDATE_CHECK=1` 可关闭自动检查，仍可手动更新。
+
 ## 配置第一台服务器
 
 以下命令都在**主力机上**执行。将 `dev` 换成你信任的 SSH 别名，先核对服务器的主机密钥，确认执行 `ssh dev` 时无需输入密码。

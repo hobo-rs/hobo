@@ -3,6 +3,7 @@ mod doctor;
 mod identity;
 mod service;
 mod ui;
+mod update;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hobo_core::ProxyKind;
@@ -46,6 +47,10 @@ struct Changes {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Check for a new release or update this Hobo installation
+    Update(update::Options),
+    #[command(name = "__check-update", hide = true)]
+    CheckUpdate,
     /// Start or stop a user proxy and manage login startup
     Service(service::Service),
     /// Open an interactive SSH session; forwarding is opt-in
@@ -364,6 +369,11 @@ fn execute(action: Action, out: &ui::Output) -> Result<Value> {
     let quiet = out.quiet;
     use Action::*;
     match action {
+        Update(options) => update::run(options, out),
+        CheckUpdate => {
+            update::refresh_in_background();
+            Ok(Value::Null)
+        }
         Service(s) => service::run(s),
         Connect {
             name,
@@ -753,6 +763,12 @@ fn main() -> std::process::ExitCode {
     let command = matches.subcommand_name().unwrap_or("hobo").to_owned();
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let out = cli.output;
+    let notify = out.interactive()
+        && !out.quiet
+        && !matches!(
+            cli.command,
+            Action::Update(_) | Action::CheckUpdate | Action::Daemon { .. } | Action::Service(_)
+        );
     // Keep the registered name for guidance even when SSH uses a different host.
     let alias = match &cli.command {
         Action::Connect { name, .. }
@@ -791,6 +807,9 @@ fn main() -> std::process::ExitCode {
         eprintln!("{}", out.render(&command, alias.as_deref(), &data, status))
     } else {
         println!("{}", out.render(&command, alias.as_deref(), &data, status))
+    }
+    if notify && code == 0 {
+        update::notify();
     }
     code.into()
 }

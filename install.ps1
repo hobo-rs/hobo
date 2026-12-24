@@ -1,7 +1,9 @@
 param(
     [string]$Version,
     [string]$Dir,
+    [string]$FromVersion,
     [switch]$DryRun,
+    [switch]$RecoverOnly,
     [switch]$NoPath,
     [switch]$AllowDowngrade,
     [switch]$Verify
@@ -41,9 +43,89 @@ function Install-Hobo {
         return $x.Length - $y.Length
     }
     function Read-Hash([string]$File) { (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant() }
+    function Invoke-Bounded([string]$File,[string]$Arguments,[int]$Seconds) {
+        $info = [Diagnostics.ProcessStartInfo]::new($File,$Arguments)
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $p = [Diagnostics.Process]::Start($info)
+        try {
+            $output = $p.StandardOutput.ReadToEndAsync()
+            if (!$p.WaitForExit($Seconds * 1000)) {
+                $p.Kill()
+                $null = $p.WaitForExit(3000)
+                throw "Verification timed out: $File"
+            }
+            if ($p.ExitCode -ne 0 -or !$output.Wait(3000)) { throw "Verification failed: $File" }
+            return $output.Result.TrimEnd([char[]]"`r`n")
+        } finally { $p.Dispose() }
+    }
     function Test-Version([string]$File) {
-        $actual = & $File --version
-        if ($LASTEXITCODE -ne 0 -or ($actual -join ' ') -cne "hobo $($tag.Substring(1))") { throw 'Unexpected hobo version' }
+        if ((Invoke-Bounded $File '--version' 15) -cne "hobo $($tag.Substring(1))") { throw 'Unexpected hobo version' }
+    }
+    function Assert-Regular([string]$File) {
+        if (![IO.File]::Exists($File) -or ([IO.File]::GetAttributes($File) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unsafe installation file: $File"
+        }
+    }
+    function Clear-Transaction {
+        # Unpublish the journal before deleting its contents.
+        $retired = Join-Path $Dir ('.hobo-retired-' + [guid]::NewGuid().ToString('N'))
+        [IO.Directory]::Move($txn,$retired)
+        foreach ($name in 'previous','receipt','next','replaced','restore') { [IO.File]::Delete((Join-Path $retired $name)) }
+        [IO.Directory]::Delete($retired)
+    }
+    function Restore-Transaction {
+        if (([IO.File]::GetAttributes($txn) -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe recovery directory' }
+        $backup = Join-Path $txn 'previous'
+        $before = Join-Path $txn 'receipt'
+        $after = Join-Path $txn 'next'
+        foreach ($file in $binary,$receipt,$before,$after) { Assert-Regular $file }
+        $prior = [IO.File]::ReadAllText($before).Trim()
+        $nextRecord = [IO.File]::ReadAllText($after).Trim()
+        foreach ($record in $prior,$nextRecord) {
+            if ($record -cnotmatch '^(\S+) [a-f0-9]{64}\z') { throw 'Invalid recovery record' }
+            Test-Tag $Matches[1]
+        }
+        $installed = [IO.File]::ReadAllText($receipt).Trim()
+        $actual = Read-Hash $binary
+        $priorHash = $prior.Split(' ')[1]
+        if ($installed -cnotin $prior,$nextRecord) { throw "Unexpected receipt; inspect $txn" }
+        if ($actual -cne $priorHash) {
+            Assert-Regular $backup
+            if ($actual -cne $nextRecord.Split(' ')[1] -or (Read-Hash $backup) -cne $priorHash) { throw "Unexpected file; inspect $txn" }
+            # The interrupted version may itself be running during recovery.
+            $failed = New-RetiredImage $actual
+            [IO.File]::Replace($backup,$binary,$failed)
+            Remove-RetiredImage $failed
+        }
+        if ($installed -cne $prior) {
+            $copy = Join-Path $txn 'restore'
+            if (![IO.File]::Exists($copy)) { [IO.File]::Copy($before,$copy) }
+            Assert-Regular $copy
+            if ([IO.File]::ReadAllText($copy).Trim() -cne $prior) { throw 'Invalid recovery copy' }
+            [IO.File]::Replace($copy,$receipt,(Join-Path $txn 'replaced'))
+        }
+        Clear-Transaction
+    }
+    function New-RetiredImage([string]$Hash) {
+        $path = Join-Path $Dir ('.hobo-' + [guid]::NewGuid().ToString('N') + '.previous')
+        [IO.File]::WriteAllText("$path.sha256",$Hash)
+        return $path
+    }
+    function Remove-RetiredImage([string]$File) {
+        # Mapped images can outlive the updater. Only retry files with a matching receipt.
+        try {
+            $marker = "$File.sha256"
+            Assert-Regular $marker
+            if ([IO.File]::Exists($File)) {
+                Assert-Regular $File
+                if ((Get-Item -LiteralPath $marker -Force).Length -ne 64 -or
+                    (Read-Hash $File) -cne [IO.File]::ReadAllText($marker)) { return }
+                [IO.File]::Delete($File)
+            }
+            [IO.File]::Delete($marker)
+        } catch { return }
     }
     function Get-Asset([string]$Name) {
         $url = "$base/$tag/$Name"
@@ -96,6 +178,31 @@ function Install-Hobo {
     $onPath = Get-Command hobo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($onPath -and $onPath.Source -ne $binary) { Write-Info "Another hobo is on PATH at $($onPath.Source)" }
     if ($Verify) { $gh = (Get-Command gh.exe -CommandType Application -ErrorAction Stop).Source }
+    $txn = Join-Path $Dir '.hobo-transaction'
+    $lock = $null
+    try {
+        if (!$DryRun) {
+            $null = [IO.Directory]::CreateDirectory($Dir)
+            $lockPath = Join-Path $Dir '.hobo-update.lock'
+            if (Test-Path -LiteralPath $lockPath) { Assert-Regular $lockPath }
+            try { $lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None') }
+            catch { throw 'Cannot lock installation; another update may be in progress' }
+            if (Test-Path -LiteralPath $txn) {
+                Restore-Transaction
+                Write-Info 'Recovered interrupted update'
+            }
+            foreach ($marker in [IO.Directory]::EnumerateFiles($Dir,'.hobo-*.previous.sha256')) {
+                if ([IO.Path]::GetFileName($marker) -cmatch '^\.hobo-[0-9a-f]{32}\.previous\.sha256\z') {
+                    Remove-RetiredImage ($marker.Substring(0,$marker.Length-7))
+                }
+            }
+            if ($RecoverOnly) { return }
+        }
+        Invoke-Installation
+    } finally { if ($lock) { $lock.Dispose() } }
+}
+
+function Invoke-Installation {
     $old = $null
     if ((Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath $receipt)) {
         foreach ($file in $binary,$receipt) {
@@ -105,6 +212,7 @@ function Install-Hobo {
         if ((Read-Hash $binary) -cne $digest) { throw 'Existing file modified' }
         if ((Compare-Tag $old $tag) -gt 0 -and !$AllowDowngrade) { throw 'Downgrade requires -AllowDowngrade' }
     }
+    if ($FromVersion -and $old -cne $FromVersion) { throw 'Installed version changed' }
     $oldPath = [Environment]::GetEnvironmentVariable('Path','User')
     $addPath = !$NoPath -and ($oldPath -split ';') -notcontains $Dir
     if ($addPath) { Write-Info 'Will append the installation directory to user PATH' }
@@ -115,8 +223,7 @@ function Install-Hobo {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $work = Join-Path $Dir ('.hobo-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $work -Force:$false
-    $previous = Join-Path $work 'previous'
-    $saved = Join-Path $work 'receipt'
+    $previous = $null
     $changed = $false
     $pathChanged = $false
     $sessionPathChanged = $false
@@ -132,8 +239,7 @@ function Install-Hobo {
         $zip = Join-Path $work $archive
         if ($items.Keys -cnotcontains $archive -or $items[$archive] -cne (Read-Hash $zip)) { throw 'SHA-256 mismatch' }
         if ($Verify) {
-            & $gh attestation verify $zip --repo $repo
-            if ($LASTEXITCODE -ne 0) { throw 'Attestation verification failed' }
+            $null = Invoke-Bounded $gh ('attestation verify "' + $zip + '" --repo ' + $repo) 120
         }
         $candidate = Join-Path $work 'hobo.exe'
         $stream = [IO.Compression.ZipFile]::OpenRead($zip)
@@ -156,10 +262,24 @@ function Install-Hobo {
             $next = Join-Path $work 'next'
             [IO.File]::WriteAllText($next,"$tag $new")
             if ($old) {
+                foreach ($file in $binary,$receipt) {
+                    if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'Concurrent change' }
+                }
+                if ([IO.File]::ReadAllText($receipt).Trim() -cne "$old $digest") { throw 'Concurrent change' }
                 if ((Read-Hash $binary) -cne $digest) { throw 'Concurrent change' }
-                [IO.File]::Replace($candidate,$binary,$previous)
+                # Prepare independent rollback data before publishing the journal.
+                $stage = Join-Path $work 'transaction'
+                $null = [IO.Directory]::CreateDirectory($stage)
+                $rollback = Join-Path $stage 'previous'
+                [IO.File]::Copy($binary,$rollback)
+                if ((Read-Hash $rollback) -cne $digest) { throw 'Concurrent change' }
+                [IO.File]::Copy($receipt,(Join-Path $stage 'receipt'))
+                [IO.File]::Copy($next,(Join-Path $stage 'next'))
+                $previous = New-RetiredImage $digest
+                [IO.Directory]::Move($stage,$txn)
                 $changed = $true
-                [IO.File]::Replace($next,$receipt,$saved)
+                [IO.File]::Replace($candidate,$binary,$previous)
+                [IO.File]::Replace($next,$receipt,(Join-Path $work 'saved'))
             } else {
                 [IO.File]::Move($candidate,$binary)
                 $changed = $true
@@ -186,8 +306,7 @@ function Install-Hobo {
         if ($pathChanged) { [Environment]::SetEnvironmentVariable('Path',$oldPath,'User') }
         if ($changed) {
             if ($old) {
-                [IO.File]::Replace($previous,$binary,(Join-Path $work 'failed'))
-                if ([IO.File]::Exists($saved)) { [IO.File]::Replace($saved,$receipt,(Join-Path $work 'failed-receipt')) }
+                Restore-Transaction
             } else {
                 [IO.File]::Delete($binary)
                 if (![IO.File]::Exists($next)) { [IO.File]::Delete($receipt) }
@@ -196,6 +315,18 @@ function Install-Hobo {
         $keep = $false
         throw
     } finally {
+        if (!$keep -and $previous) {
+            if ($changed -and [IO.Directory]::Exists($txn)) { Clear-Transaction }
+            Remove-RetiredImage $previous
+            if ([IO.File]::Exists($previous)) {
+                $cleanup = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+                $cleanup.UseShellExecute = $false
+                $cleanup.CreateNoWindow = $true
+                $cleanup.EnvironmentVariables['HOBO_PREVIOUS'] = $previous
+                $cleanup.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Milliseconds 700; try { $f=$env:HOBO_PREVIOUS; $m=$f+''.sha256''; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256 -ErrorAction Stop).Hash -ieq [IO.File]::ReadAllText($m)) { [IO.File]::Delete($f); [IO.File]::Delete($m) } } catch {}"'
+                try { [Diagnostics.Process]::Start($cleanup).Dispose() } catch { Write-Info "Old image retained at $previous" }
+            }
+        }
         if (!$keep -and [IO.Path]::GetDirectoryName($work) -eq $Dir.TrimEnd('\','/') -and [IO.Path]::GetFileName($work) -match '^\.hobo-[a-f0-9]{32}$') {
             Remove-Item -LiteralPath $work -Recurse -Force
         }

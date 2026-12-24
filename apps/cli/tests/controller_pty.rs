@@ -16,6 +16,7 @@ fn command(home: &Path, name: &str) -> Command {
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("TERM", "xterm-256color")
+        .env("HOBO_NO_UPDATE_CHECK", "1")
         .env("LANG", "C.UTF-8")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd

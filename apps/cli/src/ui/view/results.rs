@@ -3,6 +3,26 @@ use super::*;
 impl Screen {
     pub(super) fn result(&mut self, cmd: &str, d: &Value) -> bool {
         match cmd {
+            "update" => {
+                let current = field(d, "current");
+                let target = field(d, "target");
+                match field(d, "outcome").as_str() {
+                    "updated" => {
+                        self.title(Done, &format!("Hobo updated  /  {current} -> {target}"))
+                    }
+                    "verified" => self.title(Done, &format!("Hobo {current} verified")),
+                    "available" => {
+                        self.title(
+                            Info,
+                            &format!("Hobo {target} available  /  installed {current}"),
+                        );
+                        self.next("hobo update");
+                    }
+                    "current" => self.title(Done, &format!("Hobo {current} is already installed")),
+                    "ahead" => self.title(Info, &format!("Hobo {current} is newer than {target}")),
+                    _ => return false,
+                }
+            }
             "init" | "push" | "pull" | "passwd" => {
                 let label = match cmd {
                     "init" => "Vault linked",

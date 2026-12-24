@@ -6,17 +6,20 @@ hobo_install() (
     export LC_ALL=C
     tag='@HOBO_TAG@'
     version=$tag
+    from=''
     dir=$HOME/.local/bin
-    dry=0 verify=0 down=0 hint=1
+    dry=0 verify=0 down=0 hint=1 recover=0
     die() { printf '%s\n' "$*" >&2; exit 1; }
     while [ $# -gt 0 ]; do
         case "$1" in
             --version) version=${2:?missing version}; shift;;
+            --from-version) from=${2:?missing installed version}; shift;;
             --dir) dir=${2:?missing directory}; shift;;
             --dry-run) dry=1;;
             --no-path) hint=0;;
             --allow-downgrade) down=1;;
             --verify) verify=1;;
+            --recover-only) recover=1;;
             *) die "Unknown option";;
         esac
         shift
@@ -61,9 +64,29 @@ hobo_install() (
     receipt=$dir/.hobo-install
     printf 'Hobo %s  %s  ->  %s\n' "$tag" "$archive" "$binary" >&2
     for tool in tar mktemp awk sort; do command -v "$tool" >/dev/null || die "Missing $tool"; done
-    if command -v sha256sum >/dev/null; then hash() { sha256sum < "$1" | awk '{print $1}'; }
-    elif command -v shasum >/dev/null; then hash() { shasum -a 256 < "$1" | awk '{print $1}'; }
+    if command -v sha256sum >/dev/null; then checksum() { sha256sum; }
+    elif command -v shasum >/dev/null; then checksum() { shasum -a 256; }
     else die 'Missing SHA-256 tool'; fi
+    hash() {
+        sum=$(checksum < "$1") || exit 1
+        sum=${sum%% *}
+        case "$sum" in *[!a-f0-9]*) exit 1;; esac
+        [ "${#sum}" = 64 ] || exit 1
+        printf '%s\n' "$sum"
+    }
+    # macOS ships Perl but does not ship GNU timeout or flock.
+    bounded() {
+        if command -v timeout >/dev/null; then timeout -k 2 "$@"
+        else
+            /usr/bin/perl -e '
+                my $limit = shift; my $pid = fork;
+                die $! unless defined $pid;
+                if (!$pid) { exec @ARGV; die $! }
+                $SIG{ALRM} = sub { kill 9, $pid; waitpid $pid, 0; exit 124 };
+                alarm $limit; waitpid $pid, 0; exit($? ? 1 : 0);
+            ' "$@"
+        fi
+    }
     if [ "$verify" = 1 ]; then command -v gh >/dev/null || die 'Missing gh for --verify'; fi
     if command -v curl >/dev/null; then transport=curl
     elif command -v wget >/dev/null; then transport=wget
@@ -71,6 +94,52 @@ hobo_install() (
     existing=$(command -v hobo || :)
     if [ -n "$existing" ] && [ "$existing" != "$binary" ]; then
         printf 'Another hobo is on PATH at %s\n' "$existing" >&2
+    fi
+    txn=$dir/.hobo-transaction
+    regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+    clear_txn() {
+        retired=$(mktemp -d "$dir/.hobo-retired.XXXXXXXX") || return 1
+        mv "$txn" "$retired/txn" || return 1
+        rm -f "$retired/txn/previous" "$retired/txn/receipt" "$retired/txn/next" &&
+            rmdir "$retired/txn" "$retired"
+    }
+    restore() {
+        # No paths are taken from the journal. Only accept the two recorded
+        # versions, including a partially completed rollback.
+        [ -d "$txn" ] && [ ! -L "$txn" ] && regular "$binary" && regular "$receipt" &&
+            regular "$txn/receipt" && regular "$txn/next" || return 1
+        read -r prior prior_hash < "$txn/receipt" || return 1
+        read -r after after_hash < "$txn/next" || return 1
+        case "$prior$after" in *[!a-zA-Z0-9.-]*) return 1;; esac
+        compare "$prior" "$after" >/dev/null || return 1
+        case "$prior_hash$after_hash" in *[!0-9a-f]*) return 1;; esac
+        [ "${#prior_hash}" = 64 ] && [ "${#after_hash}" = 64 ] || return 1
+        installed=$(cat "$receipt") || return 1
+        actual=$(hash "$binary") || return 1
+        [ "$installed" = "$prior $prior_hash" ] || [ "$installed" = "$after $after_hash" ] || return 1
+        if [ "$actual" != "$prior_hash" ]; then
+            [ "$actual" = "$after_hash" ] && regular "$txn/previous" &&
+                [ "$(hash "$txn/previous")" = "$prior_hash" ] || return 1
+            mv -f "$txn/previous" "$binary" || return 1
+        fi
+        if [ "$installed" != "$prior $prior_hash" ]; then
+            saved=$(mktemp "$dir/.hobo-receipt.XXXXXXXX") || return 1
+            cp -p "$txn/receipt" "$saved" && mv -f "$saved" "$receipt" || return 1
+        fi
+        clear_txn
+    }
+    if [ "$dry" = 0 ]; then
+        mkdir -p "$dir"
+        lock=$dir/.hobo-update.lock
+        [ ! -L "$lock" ] && { [ ! -e "$lock" ] || regular "$lock"; } || die 'Unsafe update lock'
+        exec 9>>"$lock"
+        if command -v flock >/dev/null; then flock -n 9 || die 'Another update is in progress'
+        else /usr/bin/perl -e 'flock STDIN, 6 or exit 1' <&9 || die 'Cannot lock installation; another update may be in progress'; fi
+        if [ -e "$txn" ] || [ -L "$txn" ]; then
+            restore || die "Unsafe interrupted update; inspect $txn"
+            printf 'Recovered interrupted update\n' >&2
+        fi
+        [ "$recover" = 0 ] || exit 0
     fi
     [ ! -L "$binary" ] && [ ! -L "$receipt" ] || die 'Refusing symbolic links'
     old=''
@@ -82,14 +151,14 @@ hobo_install() (
         order=$(compare "$old" "$tag") || die 'Invalid receipt'
         [ "$down" = 1 ] || [ "$order" != 1 ] || die 'Downgrade requires --allow-downgrade'
     fi
+    [ -z "$from" ] || [ "$from" = "$old" ] || die 'Installed version changed'
     [ "$dry" = 0 ] || exit 0
-    mkdir -p "$dir"
     work=$(mktemp -d "$dir/.hobo.XXXXXXXX")
     rollback=0
     cleanup() {
         if [ "$rollback" = 1 ]; then
             if [ -n "$old" ]; then
-                mv -f "$work/previous" "$binary" && mv -f "$work/receipt" "$receipt" || return 1
+                restore || { printf 'Rollback failed; inspect %s\n' "$txn" >&2; return 1; }
             else rm -f "$binary" "$receipt"; fi
         fi
         rm -rf "$work"
@@ -111,14 +180,16 @@ hobo_install() (
         END {if(bad||!d) exit 1;print d}
     ' "$work/SHA256SUMS") || die 'Invalid checksum manifest'
     [ "$expected" = "$(hash "$work/$archive")" ] || die 'SHA-256 mismatch'
-    if [ "$verify" = 1 ]; then gh attestation verify "$work/$archive" --repo hobo-rs/hobo >&2; fi
+    if [ "$verify" = 1 ]; then bounded 120 gh attestation verify "$work/$archive" --repo hobo-rs/hobo >&2; fi
     tar -tzf "$work/$archive" > "$work/names"
     [ "$(sort "$work/names")" = "$(printf 'LICENSE\nhobo')" ] || die 'Unexpected archive entries'
     tar -tvzf "$work/$archive" > "$work/list"
     awk 'substr($0,1,1)!="-"{exit 1} END{if(NR!=2) exit 1}' "$work/list" || die 'Only regular files are allowed'
     tar -xOzf "$work/$archive" hobo > "$work/hobo"
     chmod 755 "$work/hobo"
-    check_version() { [ "$("$1" --version)" = "hobo ${tag#v}" ] || die 'Unexpected hobo version'; }
+    check_version() {
+        output=$(bounded 15 "$1" --version) && [ "$output" = "hobo ${tag#v}" ] || die 'Version check failed or timed out'
+    }
     check_version "$work/hobo"
     new=$(hash "$work/hobo")
     if [ "$old" = "$tag" ]; then
@@ -128,15 +199,21 @@ hobo_install() (
     fi
     printf '%s %s\n' "$tag" "$new" > "$work/new-receipt"
     if [ -n "$old" ]; then
+        [ ! -L "$binary" ] && [ ! -L "$receipt" ] && [ "$(cat "$receipt")" = "$old $digest" ] || die 'Concurrent change'
         [ "$(hash "$binary")" = "$digest" ] || die 'Concurrent change'
-        cp -p "$binary" "$work/previous"
-        cp -p "$receipt" "$work/receipt"
+        mkdir "$work/transaction"
+        cp -p "$binary" "$work/transaction/previous"
+        [ "$(hash "$work/transaction/previous")" = "$digest" ] || die 'Concurrent change'
+        printf '%s %s\n' "$old" "$digest" > "$work/transaction/receipt"
+        cp "$work/new-receipt" "$work/transaction/next"
+        mv "$work/transaction" "$txn"
     else [ ! -e "$binary" ] && [ ! -L "$binary" ] || die 'Concurrent install'; fi
     rollback=1
     mv -f "$work/hobo" "$binary"
     mv -f "$work/new-receipt" "$receipt"
     check_version "$binary"
     rollback=0
+    if [ -n "$old" ]; then clear_txn; fi
     if [ "$hint" = 1 ] && [ "$(command -v hobo || :)" != "$binary" ]; then
         quoted=$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")
         printf "For this shell or your shell profile, use export PATH='%s':\"\$PATH\"\n" "$quoted" >&2

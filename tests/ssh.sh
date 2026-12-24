@@ -9,6 +9,7 @@ base=$(mktemp -d "$HOME/hobo.XXXXXXXX")
 remote=$base/target
 mkdir "$base/controller" "$remote" "$base/tools"
 export HOME="$base/controller" HOBO_HOME="$base/controller/hobo" GIT_CONFIG_NOSYSTEM=1
+export HOBO_NO_UPDATE_CHECK=1
 export PATH="$base/tools:/usr/bin:/bin" LANG=C.UTF-8
 unset GNUPGHOME GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 cd "$HOME"
