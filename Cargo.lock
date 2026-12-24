@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "hobo-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "hobo-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "serde",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "hobo-platform"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "age",
  "anyhow",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "hobo-target"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "hobo-core",
@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "semver",
