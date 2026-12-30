@@ -155,20 +155,21 @@ fn session(
     alias: &str,
     m: &Machine,
     forward: &crate::agents::Forward,
-    checks: Option<&str>,
+    checking: bool,
 ) -> Result<Session> {
     let mut cmd = forward.ssh(&m.host, true)?;
     let ssh = grant(alias, "ssh", forward.agent)?;
     let gpg = grant(alias, "gpg", forward.extra.is_some())?;
-    if checks.is_some() {
+    if checking {
         cmd.args(["-T", "-o", "BatchMode=yes"]);
     } else {
         cmd.arg("-tt");
     }
+    let mut socket_dir = None;
     if let Some(path) = &forward.extra {
         dedicated(&m.host, forward.bin.as_deref())?;
         let mut setup = forward.ssh(&m.host, false)?;
-        if checks.is_some() {
+        if checking {
             setup.args(["-o", "BatchMode=yes"]);
         }
         let output = setup
@@ -190,34 +191,26 @@ fn session(
                 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
             "unexpected SSH response"
         );
-        let action = if checks.is_some() {
-            include_str!("verify.sh")
-        } else {
-            include_str!("interactive.sh")
-        };
-        let script = [crate::gpg::ENV, include_str!("session.sh"), action]
-            .join("\n")
-            .replace("\r\n", "\n")
-            .replace('\'', "'\\''");
         cmd.args([
             "-o",
             "ExitOnForwardFailure=yes",
             "-R",
             &format!("{dir}/forward:{path}"),
             &m.host,
-            &format!("bash -c '{script}' hobo {dir} {}", checks.unwrap_or("")),
         ]);
+        if checking {
+            socket_dir = Some(dir.to_owned());
+        } else {
+            // Interactive shells need stdin for the user's terminal.
+            let script = gpg_session(include_str!("interactive.sh")).replace('\'', "'\\''");
+            cmd.arg(format!("bash -c '{script}' hobo {dir}"));
+        }
     } else {
         cmd.args(["-o", "ClearAllForwardings=yes", &m.host]);
-        if let Some(args) = checks {
-            let script = include_str!("verify.sh")
-                .replace("\r\n", "\n")
-                .replace('\'', "'\\''");
-            cmd.arg(format!("bash -c '{script}' hobo - {args}"));
-        }
     }
     Ok(Session {
         cmd,
+        socket_dir,
         _ssh: ssh,
         _gpg: gpg,
     })
@@ -225,9 +218,32 @@ fn session(
 
 struct Session {
     cmd: Command,
+    socket_dir: Option<String>,
     _ssh: Option<File>,
     _gpg: Option<File>,
 }
+
+fn gpg_session(action: &str) -> String {
+    [crate::gpg::ENV, include_str!("session.sh"), action]
+        .join("\n")
+        .replace("\r\n", "\n")
+}
+
+fn check_script(dir: Option<&str>, args: &str) -> (String, String) {
+    // Git for Windows SSH can truncate long remote commands. Keep only the
+    // validated positional arguments in argv and send the script over stdin.
+    let command = format!("bash -s -- {} {args}", dir.unwrap_or("-"));
+    let verify = include_str!("verify.sh");
+    let script = if dir.is_some() {
+        gpg_session(verify)
+    } else {
+        verify.replace("\r\n", "\n")
+    };
+    // Parse the whole block before execution. Nested SSH/Git processes must
+    // never consume the remaining script as input.
+    (command, format!("{{\n{script}\n}} </dev/null\n"))
+}
+
 pub enum Check {
     Agents,
     Signing { github: bool },
@@ -270,8 +286,10 @@ pub fn check(
         ssh.as_deref().unwrap_or("-"),
         gpg.as_deref().unwrap_or("-")
     );
-    let mut session = session(alias, m, &forward, Some(&args))?;
-    let out = session.cmd.output()?;
+    let mut session = session(alias, m, &forward, true)?;
+    let (command, script) = check_script(session.socket_dir.as_deref(), &args);
+    let out = crate::output_with_input(session.cmd.arg(command), script.as_bytes())
+        .context("could not send agent check over SSH")?;
     ensure!(
         out.status.success(),
         "agent session failed; check SSH authentication and socket forwarding"
@@ -308,7 +326,7 @@ pub fn connect(
     forward: &crate::agents::Forward,
     ttl: Option<u64>,
 ) -> Result<()> {
-    let mut session = session(alias, m, forward, None)?;
+    let mut session = session(alias, m, forward, false)?;
     let mut child = session.cmd.spawn()?;
     let start = Instant::now();
     let status = if let Some(seconds) = ttl {
@@ -332,6 +350,38 @@ pub fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agent_checks_keep_scripts_out_of_ssh_arguments() {
+        let dir = "/tmp/hobo.AbCdEf123456";
+        for mode in ["agents", "signing", "github"] {
+            let args = format!("SHA256:{} {} {mode}", "a".repeat(43), "B".repeat(64));
+            let (command, input) = check_script(Some(dir), &args);
+            assert_eq!(command, format!("bash -s -- {dir} {args}"));
+            assert!(input.contains(crate::gpg::ENV.trim()));
+            assert!(input.contains(include_str!("session.sh").trim()));
+            assert!(input.contains(include_str!("verify.sh").trim()));
+            assert!(!input.contains(include_str!("interactive.sh").trim()));
+        }
+        let (command, input) = check_script(None, "SHA256:abc - agents");
+        assert_eq!(command, "bash -s -- - SHA256:abc - agents");
+        assert!(!input.contains(crate::gpg::ENV.trim()));
+        assert!(input.contains(include_str!("verify.sh").trim()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_check_reaches_the_end_of_stdin() {
+        let (command, script) = check_script(None, "- - agents");
+        let input = format!("#{}\n{script}", "x".repeat(32 * 1024));
+        let out = crate::output_with_input(
+            Command::new("bash").args(["-c", &command]),
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"skipped\nskipped\nskipped\nskipped\nskipped\n");
+    }
+
     #[test]
     fn reject_partial_or_unrecognized_checks() {
         assert!(check_result(b"verified\nverified\n").is_err());

@@ -36,21 +36,7 @@ fn check_ssh(id: &Identity, bytes: &[u8]) -> Result<()> {
 }
 
 fn gpg(cmd: &mut Command, bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut input = child.stdin.take().context("GPG pipe")?;
-    let out = std::thread::scope(|s| -> Result<_> {
-        let writer = s.spawn(move || input.write_all(bytes));
-        let out = child.wait_with_output()?;
-        writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("GPG writer failed"))?
-            .context("GPG input failed")?;
-        Ok(out)
-    })?;
+    let out = crate::output_with_input(cmd, bytes).context("GPG input failed")?;
     ensure!(
         out.status.success(),
         "GPG failed; check key format and agent availability"
